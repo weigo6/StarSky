@@ -4,7 +4,7 @@ StarSky is a Unity 6 real-time star-sky renderer designed for the externally sup
 
 A Chinese README is available at [README.zh-CN.md](README.zh-CN.md).
 
-![image](Docs\README.assets\image.png)
+![image](Docs/README.assets/image.png)
 
 ## Features
 
@@ -20,6 +20,13 @@ A Chinese README is available at [README.zh-CN.md](README.zh-CN.md).
 - Unity `6000.0.58f2`.
 - A compatible GaiaCatalogExtensions root containing `runtime/unified_j2000`, `runtime/gaia_g_lt_18_color_supplement`, and `runtime/gaia_g_18_20`.
 - A graphics platform supported by the Unity built-in rendering pipeline and the shaders in this repository.
+
+## Dataset download
+
+The required `GaiaCatalogExtensions` runtime dataset can be downloaded from Baidu Netdisk:
+
+- Link: `https://pan.baidu.com/s/1K-y_CPnaBd5JVYU_482wNw?pwd=s212`
+- Extraction code: `s212`
 
 ## Quick start
 

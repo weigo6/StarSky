@@ -2,7 +2,9 @@
 
 StarSky 是一个基于 Unity 6 的实时星空渲染工程，面向外部提供的 GaiaCatalogExtensions 运行时数据包。它组合 Hipparcos–Gaia 混合主数据集、Gaia 颜色补全数据集和超深空数据集，按可见测地区域从磁盘流式读取恒星数据，并在广角与深空视图下渲染点状恒星、银河纹理和未解析恒星辐亮度背景。
 
-![alt text](image.png)
+英文说明见 [README.md](README.md)。
+
+![image](Docs/README.assets/image.png)
 
 ## 主要能力
 
@@ -18,6 +20,13 @@ StarSky 是一个基于 Unity 6 的实时星空渲染工程，面向外部提供
 - Unity `6000.0.58f2`。
 - 一个兼容的 GaiaCatalogExtensions 根目录，其中包含 `runtime/unified_j2000`、`runtime/gaia_g_lt_18_color_supplement` 和 `runtime/gaia_g_18_20`。
 - Unity 内置渲染管线及本仓库 Shader 所支持的图形平台。
+
+## 数据集下载
+
+所需的 `GaiaCatalogExtensions` 运行时数据集可通过百度网盘下载：
+
+- 链接：`https://pan.baidu.com/s/1K-y_CPnaBd5JVYU_482wNw?pwd=s212`
+- 提取码：`s212`
 
 ## 快速开始
 
@@ -61,8 +70,6 @@ export STARSKY_GAIA_CATALOG_EXTENSIONS_PATH=/data/astronomy/GaiaCatalogExtension
 - [声明与署名](NOTICE.md)
 - [第三方声明](THIRD_PARTY_NOTICES.md)
 - [变更日志](CHANGELOG.md)
-
-英文说明见 [README.md](README.md)。
 
 ## 许可证
 
