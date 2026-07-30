@@ -9,6 +9,11 @@ namespace StarSky
     {
         private const int WindowIdOffset = 29871;
         private const float Margin = 16.0f;
+        private const float MinimumPanelWidth = 390.0f;
+        private const float MinimumPanelHeight = 420.0f;
+        private const float DefaultPanelWidth = 420.0f;
+        private const float DefaultPanelHeight = 720.0f;
+        private const float ResizeHandleSize = 18.0f;
 
         private static readonly string[] DepthModes =
             { "Perceptual Auto", "Manual Cap", "Target Depth" };
@@ -16,6 +21,10 @@ namespace StarSky
             { "Legacy", "Bounded" };
         private static readonly string[] DeepTierModes =
             { "FOV-Gated Tier", "Effective G" };
+        private static readonly string[] BackgroundRenderingStyles =
+            { "Fullscreen", "Tessellated" };
+        private static readonly string[] StarRenderingBackends =
+            { "Auto", "GPU Indirect", "Geometry" };
         private enum Page
         {
             View,
@@ -24,11 +33,22 @@ namespace StarSky
             Status
         }
 
+        [Tooltip("StarSky renderer controlled by this panel.")]
         public StarSkyRenderer rendererTarget;
+        [Tooltip("Shows the full control panel when the scene starts.")]
         public bool visibleOnStart = true;
+        [Tooltip("Places the panel against the right side of the render window on first display.")]
         public bool anchorRightOnStart = true;
+        [Tooltip("Keyboard shortcut that shows or hides the control panel.")]
         public KeyCode toggleKey = KeyCode.F2;
-        public Rect panelRect = new Rect(16.0f, 16.0f, 438.0f, 780.0f);
+        [Tooltip("Allows the control panel to be resized from its lower-right corner.")]
+        public bool allowPanelResize = true;
+        [Tooltip("Current logical position and size of the control panel.")]
+        public Rect panelRect = new Rect(
+            16.0f,
+            16.0f,
+            DefaultPanelWidth,
+            DefaultPanelHeight);
 
         private bool isVisible;
         private bool initialPositionApplied;
@@ -46,6 +66,7 @@ namespace StarSky
         private bool dataDeepTierExpanded;
         private bool dataStreamingExpanded;
         private bool dataCatalogStatusExpanded;
+        private bool statusDisplayExpanded;
         private bool statusStreamingExpanded;
         private bool statusBackgroundExpanded;
         private bool statusAppearanceExpanded;
@@ -69,6 +90,11 @@ namespace StarSky
         private Texture2D pillTexture;
         private Font englishFont;
         private bool ownsEnglishFont;
+        private bool isPanelResizing;
+        private Vector2 panelResizeStartPointer;
+        private Vector2 panelResizeStartSize;
+        private bool hasRequestedPanelSize;
+        private Vector2 requestedPanelSize;
 
         public bool IsVisible { get { return isVisible; } }
         public bool IsPointerOverPanel
@@ -116,6 +142,8 @@ namespace StarSky
             else
                 englishFont = null;
             ownsEnglishFont = false;
+            isPanelResizing = false;
+            hasRequestedPanelSize = false;
             titleStyle = null;
         }
 
@@ -138,6 +166,7 @@ namespace StarSky
                 EnsureStyles();
                 ApplyStyleFont(activeFont);
                 ApplyInitialPosition();
+                ClampPanelRectToScreen();
 
                 if (!isVisible)
                 {
@@ -146,13 +175,19 @@ namespace StarSky
                     return;
                 }
 
-                panelRect.height = Mathf.Min(panelRect.height, Mathf.Max(360.0f, Screen.height - Margin * 2.0f));
-                panelRect.width = Mathf.Min(panelRect.width, Mathf.Max(360.0f, Screen.width - Margin * 2.0f));
-                panelRect = GUI.Window(
+                hasRequestedPanelSize = false;
+                Rect nextPanelRect = GUI.Window(
                     WindowIdOffset + GetInstanceID(),
                     panelRect,
                     DrawWindow,
                     "StarSky Controls");
+                if (hasRequestedPanelSize)
+                {
+                    nextPanelRect.width = requestedPanelSize.x;
+                    nextPanelRect.height = requestedPanelSize.y;
+                }
+                panelRect = nextPanelRect;
+                ClampPanelRectToScreen();
                 panelRect.x = Mathf.Clamp(panelRect.x, 0.0f, Mathf.Max(0.0f, Screen.width - panelRect.width));
                 panelRect.y = Mathf.Clamp(panelRect.y, 0.0f, Mathf.Max(0.0f, Screen.height - panelRect.height));
             }
@@ -219,6 +254,16 @@ namespace StarSky
             rendererTarget.unresolvedMagnitudeBlendWidth = 1.0f;
             rendererTarget.unresolvedRadianceStrength = 0.1f;
             rendererTarget.unresolvedRadianceTint = Color.white;
+            rendererTarget.backgroundRenderingStyle = StarSkyRenderer.BackgroundRenderingStyle.CubeFaces;
+            rendererTarget.cubeFaceSubdivisions = 24;
+            rendererTarget.starRenderingBackend = StarSkyRenderer.StarRenderingBackend.Auto;
+            rendererTarget.maxGpuDrivenVisibleStars = 4194304;
+            rendererTarget.useGpuStarLod = true;
+            rendererTarget.gpuLodStartCandidateCount = 350000;
+            rendererTarget.gpuLodFullCandidateCount = 1800000;
+            rendererTarget.gpuLodMinimumFaintRetention = 0.28f;
+            rendererTarget.gpuBrightBucketLuminance = 0.35f;
+            rendererTarget.gpuMediumBucketLuminance = 0.05f;
 
             rendererTarget.gaiaG18To20Mode = StarSkyRenderer.GaiaG18To20Mode.FovGatedTier;
             rendererTarget.gaiaG18To20FixedRadiusPixels = 1.0f;
@@ -255,6 +300,7 @@ namespace StarSky
 
             DrawFooter();
             GUILayout.EndScrollView();
+            HandlePanelResize();
             GUI.DragWindow(new Rect(0.0f, 0.0f, panelRect.width, 24.0f));
         }
 
@@ -269,7 +315,7 @@ namespace StarSky
             GUILayout.BeginHorizontal();
             GUILayout.Label(rendererTarget.fovDegrees.ToString("0.00") + "°", titleStyle);
             GUILayout.FlexibleSpace();
-            GUILayout.BeginVertical(GUILayout.Width(165.0f));
+            GUILayout.BeginVertical(GUILayout.Width(GetHeaderValueWidth()));
             GUILayout.Label("DEEPEST VISIBLE", overlineStyle);
             GUILayout.Label("Gaia G " + rendererTarget.CurrentDeepestVisibleMagnitudeLimit.ToString("0.00"), valueStyle);
             GUILayout.EndVertical();
@@ -367,6 +413,20 @@ namespace StarSky
                 ref viewBackgroundDetailsExpanded,
                 backgroundSummary))
             {
+                GUILayout.Label("Background rendering", mutedStyle);
+                rendererTarget.backgroundRenderingStyle =
+                    (StarSkyRenderer.BackgroundRenderingStyle)GUILayout.SelectionGrid(
+                        (int)rendererTarget.backgroundRenderingStyle,
+                        BackgroundRenderingStyles,
+                        2);
+                GUI.enabled = rendererTarget.backgroundRenderingStyle ==
+                    StarSkyRenderer.BackgroundRenderingStyle.CubeFaces;
+                rendererTarget.cubeFaceSubdivisions = IntSliderRow(
+                    "Projection grid rows", rendererTarget.cubeFaceSubdivisions, 4, 64);
+                GUI.enabled = true;
+                GUILayout.Label(
+                    "Tessellated evaluates inverse projection and longitude mapping at screen-local grid vertices, preventing nonlinear projection folds. Fullscreen keeps the exact legacy per-pixel path.",
+                    mutedStyle);
                 GUI.enabled = rendererTarget.useMilkyWay;
                 rendererTarget.milkyWayIntensity = SliderRow(
                     "Milky Way brightness", rendererTarget.milkyWayIntensity, 0.0f, 5.0f, "0.00", "×");
@@ -625,19 +685,71 @@ namespace StarSky
                 rendererTarget.zoneMeshCacheBudgetMegabytes);
             if (BeginFoldoutCard("STREAMING PERFORMANCE", ref dataStreamingExpanded, streamingSummary))
             {
+                GUILayout.Label("Point-star rendering", mutedStyle);
+                rendererTarget.starRenderingBackend =
+                    (StarSkyRenderer.StarRenderingBackend)GUILayout.SelectionGrid(
+                        (int)rendererTarget.starRenderingBackend,
+                        StarRenderingBackends,
+                        3);
                 rendererTarget.maxConcurrentZoneLoads = IntSliderRow(
                     "Background loaders", rendererTarget.maxConcurrentZoneLoads, 1, 16);
                 rendererTarget.maxCompletedZonesPerFrame = IntSliderRow(
                     "Completed zones/frame", rendererTarget.maxCompletedZonesPerFrame, 0, 64);
+                rendererTarget.zonesPerDrawBatch = IntSliderRow(
+                    "Zones per draw batch", rendererTarget.zonesPerDrawBatch, 1, 32);
+                rendererTarget.maxStarBufferUploadMegabytesPerFrame = IntSliderRow(
+                    "GPU upload budget", rendererTarget.maxStarBufferUploadMegabytesPerFrame, 0, 256, " MiB/frame");
+                rendererTarget.useGpuStarLod = ToggleRow(
+                    "GPU star LOD",
+                    rendererTarget.useGpuStarLod);
+                GUI.enabled = rendererTarget.useGpuStarLod;
+                rendererTarget.gpuLodStartCandidateCount = IntSliderRow(
+                    "LOD starts at",
+                    rendererTarget.gpuLodStartCandidateCount,
+                    0,
+                    2000000,
+                    " candidates");
+                rendererTarget.gpuLodFullCandidateCount = Mathf.Max(
+                    rendererTarget.gpuLodStartCandidateCount + 1,
+                    IntSliderRow(
+                        "LOD full at",
+                        rendererTarget.gpuLodFullCandidateCount,
+                        1,
+                        4194304,
+                        " candidates"));
+                rendererTarget.gpuLodMinimumFaintRetention = SliderRow(
+                    "Minimum faint retention",
+                    rendererTarget.gpuLodMinimumFaintRetention,
+                    0.05f,
+                    1.0f,
+                    "0.00");
+                GUI.enabled = true;
+                rendererTarget.gpuBrightBucketLuminance = SliderRow(
+                    "Bright bucket threshold",
+                    rendererTarget.gpuBrightBucketLuminance,
+                    0.05f,
+                    1.0f,
+                    "0.00");
+                rendererTarget.gpuMediumBucketLuminance = Mathf.Min(
+                    rendererTarget.gpuBrightBucketLuminance - 0.001f,
+                    SliderRow(
+                        "Medium bucket threshold",
+                        rendererTarget.gpuMediumBucketLuminance,
+                        0.001f,
+                        0.35f,
+                        "0.000"));
                 rendererTarget.zoneMeshCacheBudgetMegabytes = IntSliderRow(
-                    "Mesh cache budget", rendererTarget.zoneMeshCacheBudgetMegabytes, 0, 2048, " MiB");
+                    "Star cache budget", rendererTarget.zoneMeshCacheBudgetMegabytes, 0, 2048, " MiB");
                 rendererTarget.zoneCullingPaddingDegrees = SliderRow(
                     "Zone edge prefetch", rendererTarget.zoneCullingPaddingDegrees, 0.0f, 10.0f, "0.00", "°");
                 rendererTarget.zoneCacheFrameRetention = IntSliderRow(
                     "Cache retention", rendererTarget.zoneCacheFrameRetention, 0, 3600, " frames");
                 GUILayout.Label(
-                    "Applied immediately. Completed zones/frame limits main-thread Mesh conversion; 0 is unlimited. " +
-                    "A zero cache budget disables budget-based eviction.",
+                    "Auto uses one global star source, uploads a compact range table, then runs " +
+                    "one range cull/LOD dispatch and one indirect-args dispatch. Faint, medium, " +
+                    "and bright stars are drawn as three ordered indirect layers. " +
+                    "Geometry fallback reads the same global source buffer. " +
+                    "Background passes are unaffected.",
                     mutedStyle);
                 EndCard();
             }
@@ -678,6 +790,37 @@ namespace StarSky
 
         private void DrawStatusPage()
         {
+            string displaySummary = string.Format(
+                "{0}×{1} · {2}",
+                Screen.width,
+                Screen.height,
+                GetWindowModeLabel());
+            if (BeginFoldoutCard(
+                "DISPLAY",
+                ref statusDisplayExpanded,
+                displaySummary))
+            {
+                LabelValue(
+                    "Render resolution",
+                    Screen.width.ToString() + "×" + Screen.height.ToString());
+                LabelValue("Window mode", GetWindowModeLabel());
+                if (Display.main != null)
+                {
+                    LabelValue(
+                        "Desktop resolution",
+                        Display.main.systemWidth.ToString() + "×" +
+                        Display.main.systemHeight.ToString());
+                }
+                LabelValue(
+                    "Panel size",
+                    Mathf.RoundToInt(panelRect.width).ToString() + "×" +
+                    Mathf.RoundToInt(panelRect.height).ToString());
+                LabelValue(
+                    "Reported DPI",
+                    Screen.dpi > 0.0f ? Screen.dpi.ToString("0") : "Unavailable");
+                EndCard();
+            }
+
             BeginCard("VISIBILITY");
             LabelValue("Magnitude system", "Gaia G");
             LabelValue("Depth mode", GetVisibleDepthModeLabel());
@@ -702,9 +845,38 @@ namespace StarSky
             {
                 LabelValue("Resident zones", rendererTarget.ResidentZoneCount.ToString("N0"));
                 LabelValue("Resident stars", rendererTarget.ResidentZoneStarCount.ToString("N0"));
-                LabelValue("Resident meshes", rendererTarget.ResidentZoneMeshCount.ToString("N0"));
+                LabelValue("Draw batches", rendererTarget.ResidentZoneDrawBatchCount.ToString("N0"));
+                LabelValue(
+                    "Star backend",
+                    rendererTarget.CurrentStarRenderingBackend ==
+                        StarSkyRenderer.StarRenderingBackend.GpuDrivenIndirect
+                        ? "GPU Indirect"
+                        : "Geometry");
+                LabelValue("Star submissions", rendererTarget.StarDrawSubmissionCount.ToString("N0"));
+                LabelValue("GPU candidates", rendererTarget.GpuDrivenCandidateStarCount.ToString("N0"));
+                LabelValue("GPU ranges", rendererTarget.GpuDrivenRangeCount.ToString("N0"));
+                LabelValue("Compute dispatches", rendererTarget.GpuDrivenComputeDispatchCount.ToString("N0"));
+                LabelValue(
+                    "Global source capacity",
+                    rendererTarget.GlobalStarSourceCapacity > 0
+                        ? rendererTarget.GlobalStarSourceCapacity.ToString("N0")
+                        : "Not allocated");
+                LabelValue(
+                    "Bucket capacity B/M/F",
+                    string.Format(
+                        "{0:N0} / {1:N0} / {2:N0}",
+                        rendererTarget.GpuDrivenBrightStarCapacity,
+                        rendererTarget.GpuDrivenMediumStarCapacity,
+                        rendererTarget.GpuDrivenFaintStarCapacity));
+                LabelValue(
+                    "LOD retention M/F",
+                    string.Format(
+                        "{0:P0} / {1:P0}",
+                        rendererTarget.CurrentGpuMediumLodRetention,
+                        rendererTarget.CurrentGpuFaintLodRetention));
                 LabelValue("Pending loads", rendererTarget.PendingZoneLoadCount.ToString("N0"));
-                LabelValue("Mesh cache", (rendererTarget.EstimatedZoneMeshCacheBytes / (1024.0 * 1024.0)).ToString("0.0") + " MiB");
+                LabelValue("Pending GPU upload", (rendererTarget.PendingStarBufferUploadBytes / (1024.0 * 1024.0)).ToString("0.0") + " MiB");
+                LabelValue("Star cache", (rendererTarget.EstimatedZoneMeshCacheBytes / (1024.0 * 1024.0)).ToString("0.0") + " MiB");
                 EndCard();
             }
 
@@ -720,6 +892,9 @@ namespace StarSky
                 LabelValue("Bortle response", rendererTarget.atmosphereEnabled ? "Active" : "Disabled");
                 LabelValue("Bortle index", rendererTarget.bortleIndex.ToString());
                 LabelValue("Milky Way", rendererTarget.CurrentMilkyWayPassVisible ? "Visible" : "Hidden");
+                LabelValue(
+                    "Projection path",
+                    rendererTarget.CurrentBackgroundRenderingStyle == StarSkyRenderer.BackgroundRenderingStyle.CubeFaces ? "Tessellated" : "Fullscreen");
                 LabelValue("Milky Way brightness", rendererTarget.CurrentMilkyWayBrightness.ToString("0.000"));
                 LabelValue("Unresolved FOV fade", rendererTarget.useUnresolvedFovFade ? "Active" : "Disabled");
                 LabelValue("Unresolved weight", rendererTarget.CurrentUnresolvedBackgroundWeight.ToString("0.000"));
@@ -747,8 +922,12 @@ namespace StarSky
         private void DrawFooter()
         {
             GUILayout.Space(8.0f);
+            GUILayout.BeginHorizontal();
+            if (GUILayout.Button("Reset panel size"))
+                RequestPanelSize(DefaultPanelWidth, DefaultPanelHeight);
             if (GUILayout.Button("Hide (F2)"))
                 isVisible = false;
+            GUILayout.EndHorizontal();
         }
 
         private void Tab(string label, Page page)
@@ -775,7 +954,11 @@ namespace StarSky
             if (GUILayout.Button(foldoutLabel, foldoutStyle, GUILayout.Height(27.0f)))
                 expanded = !expanded;
             if (!string.IsNullOrEmpty(summary))
-                GUILayout.Label(summary, foldoutSummaryStyle, GUILayout.Width(158.0f), GUILayout.Height(27.0f));
+                GUILayout.Label(
+                    summary,
+                    foldoutSummaryStyle,
+                    GUILayout.Width(GetSummaryWidth()),
+                    GUILayout.Height(27.0f));
             GUILayout.EndHorizontal();
 
             if (expanded)
@@ -798,9 +981,12 @@ namespace StarSky
         private float SliderRow(string label, float value, float minValue, float maxValue, string format, string suffix = "")
         {
             GUILayout.BeginHorizontal();
-            GUILayout.Label(label, GUILayout.Width(176.0f));
+            GUILayout.Label(label, GUILayout.Width(GetRowLabelWidth()));
             float result = GUILayout.HorizontalSlider(value, minValue, maxValue, GUILayout.MinWidth(104.0f));
-            GUILayout.Label(result.ToString(format) + suffix, valueStyle, GUILayout.Width(76.0f));
+            GUILayout.Label(
+                result.ToString(format) + suffix,
+                valueStyle,
+                GUILayout.Width(GetRowValueWidth()));
             GUILayout.EndHorizontal();
             return result;
         }
@@ -814,13 +1000,16 @@ namespace StarSky
         {
             float logValue = Mathf.Log(Mathf.Clamp(value, minValue, maxValue));
             GUILayout.BeginHorizontal();
-            GUILayout.Label(label, GUILayout.Width(176.0f));
+            GUILayout.Label(label, GUILayout.Width(GetRowLabelWidth()));
             float result = Mathf.Exp(GUILayout.HorizontalSlider(
                 logValue,
                 Mathf.Log(minValue),
                 Mathf.Log(maxValue),
                 GUILayout.MinWidth(104.0f)));
-            GUILayout.Label(result.ToString(format) + suffix, valueStyle, GUILayout.Width(76.0f));
+            GUILayout.Label(
+                result.ToString(format) + suffix,
+                valueStyle,
+                GUILayout.Width(GetRowValueWidth()));
             GUILayout.EndHorizontal();
             return result;
         }
@@ -840,7 +1029,7 @@ namespace StarSky
             GUILayout.BeginHorizontal();
             GUILayout.Label(label, mutedStyle);
             GUILayout.FlexibleSpace();
-            GUILayout.Label(value, valueStyle, GUILayout.Width(165.0f));
+            GUILayout.Label(value, valueStyle, GUILayout.Width(GetStatusValueWidth()));
             GUILayout.EndHorizontal();
         }
 
@@ -862,6 +1051,22 @@ namespace StarSky
                     return "PERCEPTUAL AUTO";
             }
         }
+
+        private static string GetWindowModeLabel()
+        {
+            switch (Screen.fullScreenMode)
+            {
+                case FullScreenMode.ExclusiveFullScreen:
+                    return "Exclusive Fullscreen";
+                case FullScreenMode.FullScreenWindow:
+                    return "Fullscreen Window";
+                case FullScreenMode.MaximizedWindow:
+                    return "Maximized Window";
+                default:
+                    return "Windowed";
+            }
+        }
+
         private void CaptureAppliedCatalogSettings()
         {
             if (rendererTarget == null)
@@ -887,6 +1092,106 @@ namespace StarSky
             return new Rect(Mathf.Max(Margin, Screen.width - width - Margin), Margin, width, 30.0f);
         }
 
+        private void ClampPanelRectToScreen()
+        {
+            float maximumWidth = Mathf.Max(1.0f, Screen.width - Margin * 2.0f);
+            float maximumHeight = Mathf.Max(1.0f, Screen.height - Margin * 2.0f);
+            float minimumWidth = Mathf.Min(MinimumPanelWidth, maximumWidth);
+            float minimumHeight = Mathf.Min(MinimumPanelHeight, maximumHeight);
+            panelRect.width = Mathf.Clamp(panelRect.width, minimumWidth, maximumWidth);
+            panelRect.height = Mathf.Clamp(panelRect.height, minimumHeight, maximumHeight);
+        }
+
+        private void HandlePanelResize()
+        {
+            if (!allowPanelResize)
+                return;
+
+            var handleRect = new Rect(
+                panelRect.width - ResizeHandleSize - 3.0f,
+                panelRect.height - ResizeHandleSize - 3.0f,
+                ResizeHandleSize,
+                ResizeHandleSize);
+            GUI.Label(
+                handleRect,
+                new GUIContent("↘", "Drag to resize the control panel."),
+                valueStyle);
+
+            Event current = Event.current;
+            int controlId = GUIUtility.GetControlID(FocusType.Passive);
+            if (current.type == EventType.MouseDown &&
+                current.button == 0 &&
+                handleRect.Contains(current.mousePosition))
+            {
+                GUIUtility.hotControl = controlId;
+                isPanelResizing = true;
+                panelResizeStartPointer = GUIUtility.GUIToScreenPoint(current.mousePosition);
+                panelResizeStartSize = new Vector2(panelRect.width, panelRect.height);
+                current.Use();
+                return;
+            }
+
+            if (GUIUtility.hotControl != controlId || !isPanelResizing)
+                return;
+
+            if (current.type == EventType.MouseDrag)
+            {
+                Vector2 pointer = GUIUtility.GUIToScreenPoint(current.mousePosition);
+                Vector2 delta = pointer - panelResizeStartPointer;
+                RequestPanelSize(
+                    panelResizeStartSize.x + delta.x,
+                    panelResizeStartSize.y + delta.y);
+                current.Use();
+            }
+            else if (current.type == EventType.MouseUp)
+            {
+                GUIUtility.hotControl = 0;
+                isPanelResizing = false;
+                current.Use();
+            }
+        }
+
+        private void RequestPanelSize(float width, float height)
+        {
+            float maximumWidth = Mathf.Max(1.0f, Screen.width - Margin * 2.0f);
+            float maximumHeight = Mathf.Max(1.0f, Screen.height - Margin * 2.0f);
+            requestedPanelSize = new Vector2(
+                Mathf.Clamp(
+                    width,
+                    Mathf.Min(MinimumPanelWidth, maximumWidth),
+                    maximumWidth),
+                Mathf.Clamp(
+                    height,
+                    Mathf.Min(MinimumPanelHeight, maximumHeight),
+                    maximumHeight));
+            hasRequestedPanelSize = true;
+        }
+
+        private float GetRowLabelWidth()
+        {
+            return Mathf.Clamp((panelRect.width - 48.0f) * 0.47f, 132.0f, 176.0f);
+        }
+
+        private float GetRowValueWidth()
+        {
+            return Mathf.Clamp((panelRect.width - 48.0f) * 0.20f, 60.0f, 76.0f);
+        }
+
+        private float GetStatusValueWidth()
+        {
+            return Mathf.Clamp((panelRect.width - 48.0f) * 0.44f, 128.0f, 165.0f);
+        }
+
+        private float GetHeaderValueWidth()
+        {
+            return Mathf.Clamp((panelRect.width - 48.0f) * 0.44f, 132.0f, 165.0f);
+        }
+
+        private float GetSummaryWidth()
+        {
+            return Mathf.Clamp((panelRect.width - 48.0f) * 0.42f, 118.0f, 158.0f);
+        }
+
         private void EnsureEnglishFont()
         {
             if (englishFont != null)
@@ -908,7 +1213,9 @@ namespace StarSky
                 englishFont.name = "StarSky UI";
                 englishFont.hideFlags = HideFlags.HideAndDontSave;
             }
-        }        private void EnsureStyles()
+        }
+
+        private void EnsureStyles()
         {
             if (titleStyle != null)
                 return;

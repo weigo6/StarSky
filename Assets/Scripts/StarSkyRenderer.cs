@@ -5,6 +5,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
 using UnityEngine;
@@ -42,6 +43,19 @@ namespace StarSky
         {
             EffectiveMagnitudeLimit = 0,
             FovGatedTier = 1
+        }
+
+        public enum BackgroundRenderingStyle
+        {
+            FullscreenInverseProjection = 0,
+            CubeFaces = 1
+        }
+
+        public enum StarRenderingBackend
+        {
+            Auto = 0,
+            GpuDrivenIndirect = 1,
+            GeometryShaderFallback = 2
         }
 
         private static readonly int StarTextureId = Shader.PropertyToID("_MainTex");
@@ -87,6 +101,34 @@ namespace StarSky
         private static readonly int GaiaG18To20FixedLuminanceId = Shader.PropertyToID("_StelGaiaG18To20FixedLuminance");
         private static readonly int GaiaG18To20VisibilityWeightId = Shader.PropertyToID("_StelGaiaG18To20VisibilityWeight");
         private static readonly int GaiaG18To20MagnitudeLimitId = Shader.PropertyToID("_StelGaiaG18To20MagnitudeLimit");
+        private static readonly int StarBufferId = Shader.PropertyToID("_StarSkyStarBuffer");
+        private static readonly int VisibleStarBufferId = Shader.PropertyToID("_StarSkyVisibleStarBuffer");
+        private static readonly int BrightStarBufferId = Shader.PropertyToID("_StarSkyBrightStarBuffer");
+        private static readonly int MediumStarBufferId = Shader.PropertyToID("_StarSkyMediumStarBuffer");
+        private static readonly int FaintStarBufferId = Shader.PropertyToID("_StarSkyFaintStarBuffer");
+        private static readonly int RangeBufferId = Shader.PropertyToID("_StarSkyRangeBuffer");
+        private static readonly int BucketCountersId = Shader.PropertyToID("_StarSkyBucketCounters");
+        private static readonly int IndirectArgsId = Shader.PropertyToID("_StarSkyIndirectArgs");
+        private static readonly int VisibleZoneMaskId = Shader.PropertyToID("_StarSkyVisibleZoneMask");
+        private static readonly int ZoneBatchBaseId = Shader.PropertyToID("_StarSkyZoneBatchBase");
+        private static readonly int StarOffsetId = Shader.PropertyToID("_StarSkyStarOffset");
+        private static readonly int RangeCountId = Shader.PropertyToID("_StarSkyRangeCount");
+        private static readonly int BrightCapacityId = Shader.PropertyToID("_StarSkyBrightCapacity");
+        private static readonly int MediumCapacityId = Shader.PropertyToID("_StarSkyMediumCapacity");
+        private static readonly int FaintCapacityId = Shader.PropertyToID("_StarSkyFaintCapacity");
+        private static readonly int BrightBucketLuminanceId = Shader.PropertyToID("_StarSkyBrightBucketLuminance");
+        private static readonly int MediumBucketLuminanceId = Shader.PropertyToID("_StarSkyMediumBucketLuminance");
+        private static readonly int MediumLodRetentionId = Shader.PropertyToID("_StarSkyMediumLodRetention");
+        private static readonly int FaintLodRetentionId = Shader.PropertyToID("_StarSkyFaintLodRetention");
+        private static readonly int LnInputScaleId = Shader.PropertyToID("_StelLnInputScale");
+        private static readonly int LnFovFactorId = Shader.PropertyToID("_StelLnFovFactor");
+        private static readonly int StarLinearScaleId = Shader.PropertyToID("_StelStarLinearScale");
+        private static readonly int AlphaWaOverAlphaDaId = Shader.PropertyToID("_StelAlphaWaOverAlphaDa");
+        private static readonly int LnTerm2Id = Shader.PropertyToID("_StelLnTerm2");
+        private static readonly int LnOneOverMaxDisplayLuminanceId =
+            Shader.PropertyToID("_StelLnOneOverMaxDisplayLuminance");
+        private static readonly int RelativeStarScaleId = Shader.PropertyToID("_StelRelativeStarScale");
+        private const string CubeFaceKeyword = "STARSKY_CUBEFACE";
 
         [Header("Gaia Catalog Extensions")]
         [Tooltip("Absolute path to the GaiaCatalogExtensions root containing runtime/unified_j2000 and the optional extension datasets. If empty, STARSKY_GAIA_CATALOG_EXTENSIONS_PATH or a sibling GaiaCatalogExtensions workspace directory is used.")]
@@ -128,24 +170,31 @@ namespace StarSky
         [Tooltip("Maximum Gaia G magnitude loaded from runtime catalogs. Johnson B-V affects color only.")]
         public float maxLoadedMagnitude = 20.0f;
         [Range(1000, 100000)]
+        [Tooltip("Legacy quad-mesh chunk size retained for scene compatibility. Batched point rendering no longer creates one Mesh per chunk.")]
         public int starsPerMesh = 50000;
         public bool loadOnStart = true;
         [Range(0.0f, 10.0f)]
         public float zoneCullingPaddingDegrees = 1.0f;
-        [Tooltip("Limits zone mesh creation spikes while panning or zooming. 0 means unlimited.")]
+        [Tooltip("Limits new zone load scheduling spikes while panning or zooming. 0 means unlimited.")]
         public int maxNewZonesPerFrame = 128;
         [Tooltip("Loads and decodes visible zones on worker threads while the player is running. Editor validation remains synchronous for deterministic batch rendering.")]
         public bool useAsyncZoneLoading = true;
         [Range(1, 16)]
         public int maxConcurrentZoneLoads = 2;
-        [Tooltip("Maximum completed zone payloads converted to Unity meshes per frame. 0 means unlimited.")]
+        [Tooltip("Maximum completed zone payloads registered with the batched GPU-buffer pipeline per frame. 0 means unlimited.")]
         public int maxCompletedZonesPerFrame = 4;
+        [Tooltip("Number of consecutive geodesic zones grouped into one point-star draw submission. Values up to 32 use one visibility bit mask per draw.")]
+        [Range(1, 32)]
+        public int zonesPerDrawBatch = 16;
+        [Tooltip("Maximum star-buffer upload data recorded per rendered frame. Uploads are queued on the camera command buffer; 0 means unlimited.")]
+        [Range(0, 256)]
+        public int maxStarBufferUploadMegabytesPerFrame = 16;
         [Tooltip("Loads each visible zone slightly beyond the exact visible Gaia G limit, then reuses that coverage until the next bucket. The shader still applies the exact visibility limit.")]
         [Range(0.025f, 0.5f)]
         public float magnitudeLoadBucketSize = 0.1f;
         [Tooltip("Frames that an invisible zone remains resident for fast return panning before time-based eviction. The memory budget may evict it earlier.")]
         public int zoneCacheFrameRetention = 360;
-        [Tooltip("Estimated resident star mesh budget in MiB. Invisible least-recently-used zones are evicted first. 0 means unlimited.")]
+        [Tooltip("Estimated resident packed-record and GPU-buffer budget in MiB. Invisible least-recently-used zones are evicted first. 0 means unlimited.")]
         public int zoneMeshCacheBudgetMegabytes = 256;
 
         [Header("View")]
@@ -297,6 +346,12 @@ namespace StarSky
         public float unresolvedRadianceStrength = 0.1f;
         public Color unresolvedRadianceTint = Color.white;
 
+        [Header("Background Projection Performance")]
+        [Tooltip("Cube Faces is retained as the serialized compatibility name for the tessellated screen-grid path. It evaluates inverse projection and texture coordinates per grid vertex. Fullscreen preserves the exact legacy per-pixel path.")]
+        public BackgroundRenderingStyle backgroundRenderingStyle = BackgroundRenderingStyle.CubeFaces;
+        [Tooltip("Vertical rows in the screen-local projection grid; horizontal columns are twice this value. Higher values improve texture-coordinate interpolation at additional background vertices.")]
+        [Range(4, 64)]
+        public int cubeFaceSubdivisions = 24;
         [Header("Tone Mapping")]
         public bool atmosphereEnabled = false;
         [Range(1, 9)]
@@ -319,32 +374,86 @@ namespace StarSky
         public Camera targetCamera;
         [Tooltip("BeforeForwardOpaque renders after the camera clear and before scene geometry. Use a solid-color camera clear so a later skybox pass does not cover the stars.")]
         public CameraEvent commandBufferEvent = CameraEvent.BeforeForwardOpaque;
+        [Tooltip("Auto prefers the global-source GPU pipeline: one range cull/LOD dispatch, one indirect-args dispatch, and three brightness-layer draws. It falls back to the Geometry Shader path. Background passes are unchanged.")]
+        public StarRenderingBackend starRenderingBackend = StarRenderingBackend.Auto;
+        [Tooltip("Safety limit for GPU-driven source candidates and the full-capacity faint output bucket. Larger candidate sets use the Geometry Shader fallback.")]
+        [Min(65536)]
+        public int maxGpuDrivenVisibleStars = 4194304;
+        [Tooltip("Uses stable GPU-side thinning only for medium and faint brightness buckets when the visible candidate count becomes large. Bright stars are never removed.")]
+        public bool useGpuStarLod = true;
+        [Tooltip("Candidate count where GPU LOD begins reducing medium and faint density.")]
+        [Min(0)]
+        public int gpuLodStartCandidateCount = 350000;
+        [Tooltip("Candidate count where the configured minimum faint retention is reached.")]
+        [Min(1)]
+        public int gpuLodFullCandidateCount = 1800000;
+        [Tooltip("Minimum fraction of the faint brightness bucket retained at full GPU LOD pressure.")]
+        [Range(0.05f, 1.0f)]
+        public float gpuLodMinimumFaintRetention = 0.28f;
+        [Tooltip("Computed peak luminance at or above this value enters the bright bucket and is always retained.")]
+        [Range(0.01f, 1.0f)]
+        public float gpuBrightBucketLuminance = 0.35f;
+        [Tooltip("Computed peak luminance at or above this value enters the medium bucket. Lower values enter the faint LOD bucket.")]
+        [Range(0.001f, 1.0f)]
+        public float gpuMediumBucketLuminance = 0.05f;
         public Material starMaterial;
+        [Tooltip("Optional Compute Shader override for GPU culling and projection. If omitted, Resources/StarSkyCull is loaded.")]
+        public ComputeShader starCullCompute;
+        [Tooltip("Optional material override for the indirect instanced-quad star pass. If omitted, StarSky/Star Indirect is created at runtime.")]
+        public Material indirectStarMaterial;
         public Texture2D starTexture;
 
         private readonly List<Mesh> generatedMeshes = new List<Mesh>();
         private readonly List<StarLayerIndex> catalogIndexes = new List<StarLayerIndex>();
         private readonly HashSet<StarLayerIndex> gaiaG18To20CatalogIndexes = new HashSet<StarLayerIndex>();
         private readonly Dictionary<ZoneKey, ZoneMeshCache> zoneCache = new Dictionary<ZoneKey, ZoneMeshCache>();
+        private readonly Dictionary<ZoneBatchKey, ZoneDrawBatch> zoneDrawBatches = new Dictionary<ZoneBatchKey, ZoneDrawBatch>();
         private readonly Dictionary<ZoneKey, ZoneLoadRequest> pendingZoneLoads = new Dictionary<ZoneKey, ZoneLoadRequest>();
         private readonly ConcurrentQueue<ZoneLoadResult> completedZoneLoads = new ConcurrentQueue<ZoneLoadResult>();
         private readonly HashSet<ZoneKey> visibleZoneKeys = new HashSet<ZoneKey>();
         private readonly HashSet<ZoneKey> renderableZoneKeys = new HashSet<ZoneKey>();
         private readonly List<ZoneLoadCandidate> visibleZoneOrder = new List<ZoneLoadCandidate>(512);
         private readonly List<ZoneKey> zoneKeysToRemove = new List<ZoneKey>();
+        private readonly List<ZoneBatchKey> zoneBatchKeysScratch = new List<ZoneBatchKey>();
         private readonly List<ZoneKey> pendingZoneKeysToCancel = new List<ZoneKey>();
+        private readonly List<RetiredStarBuffer> retiredStarBuffers = new List<RetiredStarBuffer>();
+        private readonly List<GlobalStarFreeRange> globalStarFreeRanges = new List<GlobalStarFreeRange>();
         private readonly List<int> visibleZoneScratch = new List<int>(512);
         private MaterialPropertyBlock starProperties;
+        private MaterialPropertyBlock indirectStarProperties;
         private MaterialPropertyBlock densityProperties;
         private MaterialPropertyBlock milkyWayProperties;
         private Material runtimeMaterial;
+        private Material runtimeIndirectStarMaterial;
         private Material runtimeDensityMaterial;
         private Material runtimeMilkyWayMaterial;
-        private Mesh densityMesh;
-        private Mesh milkyWayMesh;
+        private ComputeShader gpuDrivenKernelOwner;
+        private GraphicsBuffer globalStarSourceBuffer;
+        private GraphicsBuffer gpuDrivenRangeBuffer;
+        private GraphicsBuffer gpuDrivenBrightStarBuffer;
+        private GraphicsBuffer gpuDrivenMediumStarBuffer;
+        private GraphicsBuffer gpuDrivenFaintStarBuffer;
+        private GraphicsBuffer gpuDrivenBucketCounterBuffer;
+        private GraphicsBuffer gpuDrivenIndirectArgsStagingBuffer;
+        private GraphicsBuffer gpuDrivenIndirectArgsBuffer;
+        private int gpuDrivenCullKernel = -1;
+        private int gpuDrivenBuildArgsKernel = -1;
+        private int globalStarSourceCapacity;
+        private int globalStarSourceHighWatermark;
+        private int gpuDrivenRangeCapacity;
+        private int gpuDrivenBrightStarCapacity;
+        private int gpuDrivenMediumStarCapacity;
+        private int gpuDrivenFaintStarCapacity;
+        private GpuStarRangeRecord[] gpuDrivenRangeUploadScratch = Array.Empty<GpuStarRangeRecord>();
+        private bool gpuDrivenWarningIssued;
+        private bool globalStarSourceWarningIssued;
+        private Mesh backgroundMesh;
+        private BackgroundRenderingStyle generatedBackgroundStyle;
+        private int generatedCubeFaceSubdivisions;
         private bool densityVisible;
         private bool milkyWayVisible;
         private bool perceptualMagnitudeCacheValid;
+        private bool geometryShaderWarningIssued;
         private PerceptualMagnitudeState cachedPerceptualMagnitudeState;
         private float cachedPerceptualMagnitudeLimit;
 
@@ -380,26 +489,53 @@ namespace StarSky
         private int editorFrameCounter;
         private int catalogGeneration;
         private int completionBudgetFrame = -1;
-        private int completedMeshesThisFrame;
+        private int completedZonePayloadsThisFrame;
         private CancellationTokenSource zoneLoadCancellation;
         private long estimatedZoneMeshCacheBytes;
         private int residentZoneStarCount;
-        private int residentZoneMeshCount;
+        private int appliedZonesPerDrawBatch = -1;
 
-        private const long EstimatedMeshBytesPerStar = 152L;
-        private const long EstimatedMeshObjectOverheadBytes = 1024L;
+        private static readonly int StarDrawRecordStride = Marshal.SizeOf(typeof(StarDrawRecord));
+        private static readonly int GpuStarRangeRecordStride = Marshal.SizeOf(typeof(GpuStarRangeRecord));
+        private const int ScreenStarRecordStride = 16;
+        private const int GpuDrivenThreadGroupSize = 256;
+        private const int MinimumGpuDrivenVisibleStarCapacity = 65536;
+        private const int MinimumGpuDrivenRangeCapacity = 64;
+        private const int MaximumGpuDispatchGroupsPerAxis = 65535;
+        private const float BrightBucketCapacityFraction = 0.0625f;
+        private const float MediumBucketCapacityFraction = 0.25f;
+        private static readonly uint[] ZeroGpuBucketCounters = { 0u, 0u, 0u };
 
         public int LoadedStarCount { get; private set; }
         public int IndexedCatalogLayerCount { get; private set; }
         public int DeepestIndexedCatalogLevel { get; private set; } = -1;
         public int CurrentMaxSearchLevel { get; private set; } = -1;
         public int CommandBufferDrawCount { get; private set; }
+        public int StarDrawSubmissionCount { get; private set; }
+        public int GpuDrivenCandidateStarCount { get; private set; }
+        public int GpuDrivenVisibleStarCapacity { get { return gpuDrivenFaintStarCapacity; } }
+        public int GlobalStarSourceCapacity { get { return globalStarSourceCapacity; } }
+        public int GpuDrivenRangeCount { get; private set; }
+        public int GpuDrivenComputeDispatchCount { get; private set; }
+        public int GpuDrivenBrightStarCapacity { get { return gpuDrivenBrightStarCapacity; } }
+        public int GpuDrivenMediumStarCapacity { get { return gpuDrivenMediumStarCapacity; } }
+        public int GpuDrivenFaintStarCapacity { get { return gpuDrivenFaintStarCapacity; } }
+        public float CurrentGpuMediumLodRetention { get; private set; } = 1.0f;
+        public float CurrentGpuFaintLodRetention { get; private set; } = 1.0f;
+        public bool UsesGpuDrivenStars { get; private set; }
+        public StarRenderingBackend CurrentStarRenderingBackend { get; private set; } =
+            StarRenderingBackend.GeometryShaderFallback;
         public float CurrentZoneSearchFovDegrees { get; private set; }
         public int ResidentZoneCount { get { return zoneCache.Count; } }
         public int ResidentZoneStarCount { get { return residentZoneStarCount; } }
-        public int ResidentZoneMeshCount { get { return residentZoneMeshCount; } }
+        public int ResidentZoneMeshCount { get { return zoneDrawBatches.Count; } }
+        public int ResidentZoneDrawBatchCount { get { return zoneDrawBatches.Count; } }
         public int PendingZoneLoadCount { get { return pendingZoneLoads.Count; } }
         public long EstimatedZoneMeshCacheBytes { get { return estimatedZoneMeshCacheBytes; } }
+        public long PendingStarBufferUploadBytes { get { return GetPendingStarBufferUploadBytes(); } }
+        public bool UsesBatchedGeometryStars { get { return SystemInfo.supportsGeometryShaders; } }
+        public BackgroundRenderingStyle CurrentBackgroundRenderingStyle { get { return backgroundRenderingStyle; } }
+
         public float CurrentMilkyWayFovWeight { get; private set; }
         public float CurrentMilkyWayBrightness { get; private set; }
         public bool CurrentMilkyWayPassVisible { get { return milkyWayVisible; } }
@@ -462,6 +598,99 @@ namespace StarSky
             }
         }
 
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct StarDrawRecord
+        {
+            public Vector4 DirectionMagnitude;
+            public uint PackedColor;
+            public uint ZoneIndex;
+            public float DatasetMarker;
+            public float Padding;
+        }
+
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct GpuStarRangeRecord
+        {
+            public uint SourceOffset;
+            public uint StarCount;
+            public uint VisibleMask;
+            public uint ZoneBase;
+        }
+
+        private struct GlobalStarFreeRange
+        {
+            public int Offset;
+            public int Capacity;
+
+            public GlobalStarFreeRange(int offset, int capacity)
+            {
+                Offset = offset;
+                Capacity = capacity;
+            }
+        }
+
+        private readonly struct ZoneBatchKey : IEquatable<ZoneBatchKey>
+        {
+            public readonly int LayerIndex;
+            public readonly int BatchIndex;
+
+            public ZoneBatchKey(int layerIndex, int batchIndex)
+            {
+                LayerIndex = layerIndex;
+                BatchIndex = batchIndex;
+            }
+
+            public bool Equals(ZoneBatchKey other)
+            {
+                return LayerIndex == other.LayerIndex && BatchIndex == other.BatchIndex;
+            }
+
+            public override bool Equals(object obj)
+            {
+                return obj is ZoneBatchKey other && Equals(other);
+            }
+
+            public override int GetHashCode()
+            {
+                unchecked
+                {
+                    return (LayerIndex * 397) ^ BatchIndex;
+                }
+            }
+        }
+
+        private sealed class PendingBufferUpload
+        {
+            public StarDrawRecord[] Records;
+            public int SourceOffset;
+            public int DestinationOffset;
+            public int Count;
+        }
+
+        private sealed class ZoneDrawBatch
+        {
+            public readonly ZoneBatchKey Key;
+            public readonly List<PendingBufferUpload> PendingUploads = new List<PendingBufferUpload>();
+            public int SourceOffset = -1;
+            public int SourceCapacity;
+            public int StarCount;
+            public int UploadedStarCount;
+            public uint VisibleMask;
+            public long EstimatedBytes;
+
+            public ZoneDrawBatch(ZoneBatchKey key)
+            {
+                Key = key;
+            }
+        }
+
+        private sealed class RetiredStarBuffer
+        {
+            public GraphicsBuffer Buffer;
+            public int ReleaseFrame;
+        }
+
+
         private readonly struct ZoneLoadCandidate
         {
             public readonly ZoneKey Key;
@@ -476,7 +705,7 @@ namespace StarSky
 
         private sealed class ZoneMeshCache
         {
-            public readonly List<Mesh> Meshes = new List<Mesh>();
+            public readonly List<StarDrawRecord[]> RecordChunks = new List<StarDrawRecord[]>();
             public int LastTouchedFrame;
             public int StarCount;
             public bool Visible;
@@ -543,7 +772,7 @@ namespace StarSky
             public uint StartRecordIndex;
             public uint LoadedRecordCount;
             public bool ReachedEndOfZone;
-            public List<CatalogStar> Stars;
+            public StarDrawRecord[] Records;
             public Exception Error;
         }
 
@@ -589,8 +818,6 @@ namespace StarSky
         private void Update()
         {
             EnsureCommandBufferAttached();
-            ApplyMaterialState();
-            RebuildCommandBuffer();
         }
 
         private void OnValidate()
@@ -602,6 +829,25 @@ namespace StarSky
             starsPerMesh = Mathf.Max(1000, starsPerMesh);
             maxConcurrentZoneLoads = Mathf.Max(1, maxConcurrentZoneLoads);
             maxCompletedZonesPerFrame = Mathf.Max(0, maxCompletedZonesPerFrame);
+            zonesPerDrawBatch = Mathf.Clamp(zonesPerDrawBatch, 1, 32);
+            maxStarBufferUploadMegabytesPerFrame = Mathf.Max(0, maxStarBufferUploadMegabytesPerFrame);
+            maxGpuDrivenVisibleStars = Mathf.Max(
+                MinimumGpuDrivenVisibleStarCapacity,
+                maxGpuDrivenVisibleStars);
+            gpuLodStartCandidateCount = Mathf.Max(0, gpuLodStartCandidateCount);
+            gpuLodFullCandidateCount = Mathf.Max(
+                gpuLodStartCandidateCount + 1,
+                gpuLodFullCandidateCount);
+            gpuLodMinimumFaintRetention = Mathf.Clamp(
+                gpuLodMinimumFaintRetention,
+                0.05f,
+                1.0f);
+            gpuBrightBucketLuminance = Mathf.Clamp(gpuBrightBucketLuminance, 0.01f, 1.0f);
+            gpuMediumBucketLuminance = Mathf.Clamp(
+                gpuMediumBucketLuminance,
+                0.001f,
+                gpuBrightBucketLuminance);
+            cubeFaceSubdivisions = Mathf.Clamp(cubeFaceSubdivisions, 4, 64);
             magnitudeLoadBucketSize = Mathf.Clamp(magnitudeLoadBucketSize, 0.025f, 0.5f);
             zoneCullingPaddingDegrees = Mathf.Clamp(zoneCullingPaddingDegrees, 0.0f, 10.0f);
             zoneCacheFrameRetention = Mathf.Max(-1, zoneCacheFrameRetention);
@@ -657,7 +903,7 @@ namespace StarSky
 
             EnsureCommandBufferAttached();
             ApplyMaterialState();
-            RebuildCommandBuffer();
+            RebuildCommandBuffer(true);
         }
 
         [ContextMenu("Reload StarSky Catalog")]
@@ -722,28 +968,72 @@ namespace StarSky
             if (unresolvedStarRadianceTexture == null)
                 unresolvedStarRadianceTexture = Resources.Load<Texture2D>("StarSkyUnresolvedStarRadiance");
 
-            if (starMaterial != null)
-                return;
-
-            Shader shader = Shader.Find("StarSky/Star Billboard");
-            if (shader == null)
-                return;
-
-            if (runtimeMaterial == null)
+            if (starMaterial == null)
             {
-                runtimeMaterial = new Material(shader)
+                Shader shader = Shader.Find("StarSky/Star Billboard");
+                if (shader != null && runtimeMaterial == null)
                 {
-                    name = "Runtime StarSky Star Billboard"
-                };
+                    runtimeMaterial = new Material(shader)
+                    {
+                        name = "Runtime StarSky Star Billboard"
+                    };
+                }
+
+                if (runtimeMaterial != null)
+                    starMaterial = runtimeMaterial;
             }
 
-            starMaterial = runtimeMaterial;
+            if (starCullCompute == null)
+                starCullCompute = Resources.Load<ComputeShader>("StarSkyCull");
+
+            if (gpuDrivenKernelOwner != starCullCompute)
+            {
+                gpuDrivenKernelOwner = starCullCompute;
+                gpuDrivenCullKernel = -1;
+                gpuDrivenBuildArgsKernel = -1;
+            }
+
+            if (starCullCompute != null &&
+                (gpuDrivenCullKernel < 0 || gpuDrivenBuildArgsKernel < 0))
+            {
+                try
+                {
+                    gpuDrivenCullKernel = starCullCompute.FindKernel("CullProjectRanges");
+                    gpuDrivenBuildArgsKernel = starCullCompute.FindKernel("BuildIndirectArgs");
+                }
+                catch (Exception)
+                {
+                    gpuDrivenCullKernel = -1;
+                    gpuDrivenBuildArgsKernel = -1;
+                }
+            }
+
+            if (indirectStarMaterial == null)
+            {
+                Shader indirectShader = Resources.Load<Shader>("StarSkyIndirect");
+                if (indirectShader == null)
+                    indirectShader = Shader.Find("StarSky/Star Indirect");
+                if (indirectShader != null && runtimeIndirectStarMaterial == null)
+                {
+                    runtimeIndirectStarMaterial = new Material(indirectShader)
+                    {
+                        name = "Runtime StarSky Star Indirect"
+                    };
+                }
+
+                if (runtimeIndirectStarMaterial != null)
+                    indirectStarMaterial = runtimeIndirectStarMaterial;
+            }
         }
 
         private void ApplyMaterialState()
         {
-            if (starMaterial == null)
+            EnsureMaterial();
+            if (starMaterial == null &&
+                (starCullCompute == null || indirectStarMaterial == null))
+            {
                 return;
+            }
 
             EnsurePropertyBlocks();
             starProperties.Clear();
@@ -1153,6 +1443,7 @@ namespace StarSky
         {
             if (!loaded || catalogIndexes.Count == 0)
                 return;
+            EnsureZoneBatchConfiguration();
 
             int currentFrame = Application.isPlaying ? Time.frameCount : ++editorFrameCounter;
             visibleZoneKeys.Clear();
@@ -1252,15 +1543,19 @@ namespace StarSky
                         key.ZoneIndex,
                         startRecordIndex,
                         magnitudeLimitForLoad);
-                    AppendZoneMeshes(
-                        key,
+                    StarDrawRecord[] records = BuildStarDrawRecords(
                         readResult.Stars,
+                        key.ZoneIndex,
+                        gaiaG18To20CatalogIndexes.Contains(layer),
+                        CancellationToken.None);
+                    AppendZoneRecords(
+                        key,
+                        records,
                         currentFrame,
                         startRecordIndex,
                         readResult.LoadedRecordCount,
                         magnitudeLimitForLoad,
-                        readResult.ReachedEndOfZone,
-                        gaiaG18To20CatalogIndexes.Contains(layer));
+                        readResult.ReachedEndOfZone);
                 }
 
                 loadsRemaining--;
@@ -1284,6 +1579,7 @@ namespace StarSky
                 DestroyCachedZone(zoneKeysToRemove[i]);
 
             EnforceZoneMeshCacheBudget();
+            UpdateZoneBatchVisibilityMasks();
         }
 
         private static int CompareZoneLoadCandidates(ZoneLoadCandidate left, ZoneLoadCandidate right)
@@ -1389,6 +1685,7 @@ namespace StarSky
         {
             StarLayerIndex layer = catalogIndexes[key.LayerIndex];
             int generation = catalogGeneration;
+            bool markGaiaG18To20Extension = gaiaG18To20CatalogIndexes.Contains(layer);
             var request = new ZoneLoadRequest(EnsureZoneLoadCancellation().Token)
             {
                 Generation = generation,
@@ -1410,6 +1707,11 @@ namespace StarSky
                         magnitudeLimitForLoad,
                         0,
                         token);
+                    StarDrawRecord[] records = BuildStarDrawRecords(
+                        readResult.Stars,
+                        key.ZoneIndex,
+                        markGaiaG18To20Extension,
+                        token);
                     token.ThrowIfCancellationRequested();
                     completedZoneLoads.Enqueue(new ZoneLoadResult
                     {
@@ -1419,7 +1721,7 @@ namespace StarSky
                         StartRecordIndex = startRecordIndex,
                         LoadedRecordCount = readResult.LoadedRecordCount,
                         ReachedEndOfZone = readResult.ReachedEndOfZone,
-                        Stars = readResult.Stars
+                        Records = records
                     });
                 }
                 catch (OperationCanceledException)
@@ -1452,13 +1754,13 @@ namespace StarSky
             if (completionBudgetFrame != currentFrame)
             {
                 completionBudgetFrame = currentFrame;
-                completedMeshesThisFrame = 0;
+                completedZonePayloadsThisFrame = 0;
             }
 
-            int meshBuildBudget = maxCompletedZonesPerFrame <= 0
+            int completionBudget = maxCompletedZonesPerFrame <= 0
                 ? int.MaxValue
-                : Mathf.Max(0, maxCompletedZonesPerFrame - completedMeshesThisFrame);
-            while (meshBuildBudget > 0 && completedZoneLoads.TryDequeue(out ZoneLoadResult result))
+                : Mathf.Max(0, maxCompletedZonesPerFrame - completedZonePayloadsThisFrame);
+            while (completionBudget > 0 && completedZoneLoads.TryDequeue(out ZoneLoadResult result))
             {
                 if (result.Generation != catalogGeneration)
                     continue;
@@ -1478,7 +1780,7 @@ namespace StarSky
                     continue;
                 }
 
-                if (!visibleZoneKeys.Contains(result.Key) || result.Stars == null)
+                if (!visibleZoneKeys.Contains(result.Key) || result.Records == null)
                     continue;
 
                 if (zoneCache.TryGetValue(result.Key, out ZoneMeshCache cached))
@@ -1491,19 +1793,17 @@ namespace StarSky
                     continue;
                 }
 
-                int addedMeshCount = AppendZoneMeshes(
-                    result.Key,
-                    result.Stars,
-                    currentFrame,
-                    result.StartRecordIndex,
-                    result.LoadedRecordCount,
-                    result.MagnitudeLimit,
-                    result.ReachedEndOfZone,
-                    gaiaG18To20CatalogIndexes.Contains(catalogIndexes[result.Key.LayerIndex]));
-                if (addedMeshCount > 0)
+                if (AppendZoneRecords(
+                        result.Key,
+                        result.Records,
+                        currentFrame,
+                        result.StartRecordIndex,
+                        result.LoadedRecordCount,
+                        result.MagnitudeLimit,
+                        result.ReachedEndOfZone))
                 {
-                    completedMeshesThisFrame++;
-                    meshBuildBudget--;
+                    completedZonePayloadsThisFrame++;
+                    completionBudget--;
                 }
             }
         }
@@ -1592,20 +1892,66 @@ namespace StarSky
             get { return UsesFovGatedGaiaG18To20Mode; }
         }
 
-        private int AppendZoneMeshes(
-            ZoneKey key,
+        private static StarDrawRecord[] BuildStarDrawRecords(
             IReadOnlyList<CatalogStar> stars,
+            int zoneIndex,
+            bool markGaiaG18To20Extension,
+            CancellationToken cancellationToken)
+        {
+            if (stars == null || stars.Count == 0)
+                return Array.Empty<StarDrawRecord>();
+
+            var records = new StarDrawRecord[stars.Count];
+            float datasetMarker = markGaiaG18To20Extension ? 1.0f : 0.0f;
+            for (int i = 0; i < stars.Count; i++)
+            {
+                if ((i & 1023) == 0)
+                    cancellationToken.ThrowIfCancellationRequested();
+
+                CatalogStar star = stars[i];
+                Color32 color = ToneAndColor.ColorForBVIndex(star.BVIndex);
+                records[i] = new StarDrawRecord
+                {
+                    DirectionMagnitude = new Vector4(
+                        star.Direction.x,
+                        star.Direction.y,
+                        star.Direction.z,
+                        star.Magnitude),
+                    PackedColor = PackColor32(color),
+                    ZoneIndex = unchecked((uint)zoneIndex),
+                    DatasetMarker = datasetMarker,
+                    Padding = 0.0f
+                };
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            return records;
+        }
+
+        private static uint PackColor32(Color32 color)
+        {
+            return color.r |
+                ((uint)color.g << 8) |
+                ((uint)color.b << 16) |
+                ((uint)color.a << 24);
+        }
+
+        private bool AppendZoneRecords(
+            ZoneKey key,
+            StarDrawRecord[] records,
             int currentFrame,
             uint startRecordIndex,
             uint loadedRecordCount,
             float magnitudeLimitForLoad,
-            bool reachedEndOfZone,
-            bool markGaiaG18To20Extension)
+            bool reachedEndOfZone)
         {
+            if (records == null)
+                return false;
+
             if (!zoneCache.TryGetValue(key, out ZoneMeshCache cache))
             {
                 if (startRecordIndex != 0)
-                    return 0;
+                    return false;
 
                 cache = new ZoneMeshCache
                 {
@@ -1615,36 +1961,29 @@ namespace StarSky
             }
             else if (cache.LoadedRecordCount != startRecordIndex)
             {
-                return 0;
+                return false;
             }
 
             cache.LastTouchedFrame = currentFrame;
             SetCacheActive(cache, renderableZoneKeys.Contains(key));
 
-            int addedMeshCount = 0;
-            int chunkSize = Mathf.Clamp(starsPerMesh, 1000, 100000);
-            for (int start = 0; start < stars.Count; start += chunkSize)
+            if (records.Length > 0)
             {
-                int count = Mathf.Min(chunkSize, stars.Count - start);
-                Mesh mesh = BuildMeshChunk(stars, start, count, markGaiaG18To20Extension);
-                cache.Meshes.Add(mesh);
-                generatedMeshes.Add(mesh);
-                addedMeshCount++;
+                cache.RecordChunks.Add(records);
+                long addedBytes = records.LongLength * StarDrawRecordStride;
+                cache.StarCount += records.Length;
+                cache.EstimatedBytes += addedBytes;
+                estimatedZoneMeshCacheBytes += addedBytes;
+                residentZoneStarCount += records.Length;
+                AppendRecordsToZoneBatch(key, records);
             }
 
-            long addedBytes = stars.Count * EstimatedMeshBytesPerStar +
-                addedMeshCount * EstimatedMeshObjectOverheadBytes;
-            cache.StarCount += stars.Count;
             cache.LoadedRecordCount = loadedRecordCount;
             cache.LoadedThroughMagnitude = Mathf.Max(
                 cache.LoadedThroughMagnitude,
                 magnitudeLimitForLoad);
             cache.ReachedEndOfZone = cache.ReachedEndOfZone || reachedEndOfZone;
-            cache.EstimatedBytes += addedBytes;
-            estimatedZoneMeshCacheBytes += addedBytes;
-            residentZoneStarCount += stars.Count;
-            residentZoneMeshCount += addedMeshCount;
-            return addedMeshCount;
+            return true;
         }
 
         private static void SetCacheActive(ZoneMeshCache cache, bool active)
@@ -1652,24 +1991,422 @@ namespace StarSky
             cache.Visible = active;
         }
 
+        private ZoneBatchKey GetZoneBatchKey(ZoneKey zoneKey)
+        {
+            int batchSize = appliedZonesPerDrawBatch > 0
+                ? appliedZonesPerDrawBatch
+                : Mathf.Clamp(zonesPerDrawBatch, 1, 32);
+            return new ZoneBatchKey(zoneKey.LayerIndex, zoneKey.ZoneIndex / batchSize);
+        }
+
+        private void EnsureZoneBatchConfiguration()
+        {
+            int batchSize = Mathf.Clamp(zonesPerDrawBatch, 1, 32);
+            if (appliedZonesPerDrawBatch == batchSize)
+                return;
+
+            appliedZonesPerDrawBatch = batchSize;
+            RebuildAllZoneDrawBatches();
+        }
+
+        private void RebuildAllZoneDrawBatches()
+        {
+            foreach (KeyValuePair<ZoneBatchKey, ZoneDrawBatch> pair in zoneDrawBatches)
+            {
+                ZoneDrawBatch batch = pair.Value;
+                estimatedZoneMeshCacheBytes = Math.Max(
+                    0L,
+                    estimatedZoneMeshCacheBytes - batch.EstimatedBytes);
+            }
+            zoneDrawBatches.Clear();
+            globalStarFreeRanges.Clear();
+            globalStarSourceHighWatermark = 0;
+
+            zoneBatchKeysScratch.Clear();
+            foreach (KeyValuePair<ZoneKey, ZoneMeshCache> pair in zoneCache)
+            {
+                if (pair.Value.RecordChunks.Count == 0)
+                    continue;
+
+                ZoneBatchKey batchKey = GetZoneBatchKey(pair.Key);
+                if (zoneDrawBatches.ContainsKey(batchKey))
+                    continue;
+
+                zoneDrawBatches.Add(batchKey, new ZoneDrawBatch(batchKey));
+                zoneBatchKeysScratch.Add(batchKey);
+            }
+
+            for (int i = 0; i < zoneBatchKeysScratch.Count; i++)
+                RebuildZoneDrawBatch(zoneBatchKeysScratch[i]);
+            zoneBatchKeysScratch.Clear();
+        }
+
+        private ZoneDrawBatch GetOrCreateZoneDrawBatch(ZoneBatchKey key)
+        {
+            if (!zoneDrawBatches.TryGetValue(key, out ZoneDrawBatch batch))
+            {
+                batch = new ZoneDrawBatch(key);
+                zoneDrawBatches.Add(key, batch);
+            }
+            return batch;
+        }
+
+        private void AppendRecordsToZoneBatch(ZoneKey zoneKey, StarDrawRecord[] records)
+        {
+            if (records == null || records.Length == 0)
+                return;
+
+            ZoneBatchKey batchKey = GetZoneBatchKey(zoneKey);
+            ZoneDrawBatch batch = GetOrCreateZoneDrawBatch(batchKey);
+            int requiredCount = checked(batch.StarCount + records.Length);
+            if (batch.SourceOffset < 0 || batch.SourceCapacity < requiredCount)
+            {
+                RebuildZoneDrawBatch(batchKey);
+                return;
+            }
+
+            QueueBufferUpload(batch, records, batch.StarCount);
+            batch.StarCount = requiredCount;
+        }
+
+        private void RebuildZoneDrawBatch(ZoneBatchKey batchKey)
+        {
+            int batchSize = Mathf.Max(1, appliedZonesPerDrawBatch);
+            int firstZoneIndex = batchKey.BatchIndex * batchSize;
+            int endZoneIndex = firstZoneIndex + batchSize;
+            int totalRecordCount = 0;
+
+            for (int zoneIndex = firstZoneIndex; zoneIndex < endZoneIndex; zoneIndex++)
+            {
+                var zoneKey = new ZoneKey(batchKey.LayerIndex, zoneIndex);
+                if (!zoneCache.TryGetValue(zoneKey, out ZoneMeshCache cache))
+                    continue;
+
+                for (int chunkIndex = 0; chunkIndex < cache.RecordChunks.Count; chunkIndex++)
+                    totalRecordCount = checked(totalRecordCount + cache.RecordChunks[chunkIndex].Length);
+            }
+
+            if (totalRecordCount == 0)
+            {
+                RemoveZoneDrawBatch(batchKey);
+                return;
+            }
+
+            ZoneDrawBatch batch = GetOrCreateZoneDrawBatch(batchKey);
+            int desiredCapacity = GetStarBufferCapacity(totalRecordCount);
+            bool replaceRange = batch.SourceOffset < 0 ||
+                batch.SourceCapacity < totalRecordCount ||
+                batch.SourceCapacity > desiredCapacity * 2L;
+            if (replaceRange && !ReplaceZoneDrawBatchRange(batch, desiredCapacity))
+                return;
+
+            batch.PendingUploads.Clear();
+            batch.StarCount = totalRecordCount;
+            batch.UploadedStarCount = 0;
+            QueueZoneDrawBatchRecordChunks(batch);
+        }
+
+        private static int GetStarBufferCapacity(int requiredCount)
+        {
+            int capacity = 1024;
+            while (capacity < requiredCount && capacity <= int.MaxValue / 2)
+                capacity <<= 1;
+            return Math.Max(requiredCount, capacity);
+        }
+
+        private bool ReplaceZoneDrawBatchRange(ZoneDrawBatch batch, int capacity)
+        {
+            if (!TryAllocateGlobalStarRange(capacity, out int sourceOffset, out string reason))
+            {
+                batch.PendingUploads.Clear();
+                batch.UploadedStarCount = 0;
+                if (!globalStarSourceWarningIssued)
+                {
+                    globalStarSourceWarningIssued = true;
+                    Debug.LogWarning(
+                        "StarSky could not allocate the global star source buffer because " +
+                        reason + ". The affected zone batch will remain hidden.",
+                        this);
+                }
+                return false;
+            }
+
+            estimatedZoneMeshCacheBytes = Math.Max(
+                0L,
+                estimatedZoneMeshCacheBytes - batch.EstimatedBytes);
+            FreeGlobalStarRange(batch.SourceOffset, batch.SourceCapacity);
+            batch.SourceOffset = sourceOffset;
+            batch.SourceCapacity = Mathf.Max(1, capacity);
+            batch.EstimatedBytes = batch.SourceCapacity * (long)StarDrawRecordStride;
+            estimatedZoneMeshCacheBytes += batch.EstimatedBytes;
+            globalStarSourceWarningIssued = false;
+            return true;
+        }
+
+        private bool TryAllocateGlobalStarRange(
+            int requestedCapacity,
+            out int sourceOffset,
+            out string reason)
+        {
+            int capacity = Mathf.Max(1, requestedCapacity);
+            int bestRangeIndex = -1;
+            int bestRangeCapacity = int.MaxValue;
+            for (int i = 0; i < globalStarFreeRanges.Count; i++)
+            {
+                GlobalStarFreeRange range = globalStarFreeRanges[i];
+                if (range.Capacity < capacity || range.Capacity >= bestRangeCapacity)
+                    continue;
+
+                bestRangeIndex = i;
+                bestRangeCapacity = range.Capacity;
+            }
+
+            if (bestRangeIndex >= 0)
+            {
+                GlobalStarFreeRange range = globalStarFreeRanges[bestRangeIndex];
+                sourceOffset = range.Offset;
+                if (range.Capacity == capacity)
+                {
+                    globalStarFreeRanges.RemoveAt(bestRangeIndex);
+                }
+                else
+                {
+                    range.Offset += capacity;
+                    range.Capacity -= capacity;
+                    globalStarFreeRanges[bestRangeIndex] = range;
+                }
+
+                reason = null;
+                return true;
+            }
+
+            long requiredCapacity = (long)globalStarSourceHighWatermark + capacity;
+            if (requiredCapacity > int.MaxValue)
+            {
+                sourceOffset = -1;
+                reason = "the requested source range exceeds the maximum GraphicsBuffer size";
+                return false;
+            }
+
+            if (!EnsureGlobalStarSourceCapacity((int)requiredCapacity, out reason))
+            {
+                sourceOffset = -1;
+                return false;
+            }
+
+            sourceOffset = globalStarSourceHighWatermark;
+            globalStarSourceHighWatermark += capacity;
+            return true;
+        }
+
+        private bool EnsureGlobalStarSourceCapacity(int requiredCapacity, out string reason)
+        {
+            if (globalStarSourceBuffer != null &&
+                globalStarSourceCapacity >= requiredCapacity)
+            {
+                reason = null;
+                return true;
+            }
+
+            int capacity = Mathf.Max(MinimumGpuDrivenVisibleStarCapacity, 1);
+            while (capacity < requiredCapacity && capacity <= int.MaxValue / 2)
+                capacity <<= 1;
+            capacity = Math.Max(requiredCapacity, capacity);
+
+            GraphicsBuffer replacementBuffer = null;
+            try
+            {
+                replacementBuffer = new GraphicsBuffer(
+                    GraphicsBuffer.Target.Structured,
+                    capacity,
+                    StarDrawRecordStride);
+            }
+            catch (Exception exception)
+            {
+                replacementBuffer?.Release();
+                reason = "allocation of " + capacity.ToString("N0") +
+                    " star records failed: " + exception.Message;
+                return false;
+            }
+
+            GraphicsBuffer previousBuffer = globalStarSourceBuffer;
+            globalStarSourceBuffer = replacementBuffer;
+            globalStarSourceCapacity = capacity;
+            RetireStarBuffer(previousBuffer);
+            QueueAllGlobalStarSourceUploads();
+            reason = null;
+            return true;
+        }
+
+        private void FreeGlobalStarRange(int offset, int capacity)
+        {
+            if (offset < 0 || capacity <= 0)
+                return;
+
+            globalStarFreeRanges.Add(new GlobalStarFreeRange(offset, capacity));
+            globalStarFreeRanges.Sort(
+                (left, right) => left.Offset.CompareTo(right.Offset));
+
+            for (int i = globalStarFreeRanges.Count - 1; i > 0; i--)
+            {
+                GlobalStarFreeRange right = globalStarFreeRanges[i];
+                GlobalStarFreeRange left = globalStarFreeRanges[i - 1];
+                if ((long)left.Offset + left.Capacity != right.Offset)
+                    continue;
+
+                left.Capacity += right.Capacity;
+                globalStarFreeRanges[i - 1] = left;
+                globalStarFreeRanges.RemoveAt(i);
+            }
+
+            bool trimmedRange = true;
+            while (trimmedRange && globalStarFreeRanges.Count > 0)
+            {
+                int lastIndex = globalStarFreeRanges.Count - 1;
+                GlobalStarFreeRange last = globalStarFreeRanges[lastIndex];
+                if ((long)last.Offset + last.Capacity != globalStarSourceHighWatermark)
+                {
+                    trimmedRange = false;
+                    continue;
+                }
+
+                globalStarSourceHighWatermark = last.Offset;
+                globalStarFreeRanges.RemoveAt(lastIndex);
+            }
+        }
+
+        private void QueueAllGlobalStarSourceUploads()
+        {
+            foreach (KeyValuePair<ZoneBatchKey, ZoneDrawBatch> pair in zoneDrawBatches)
+            {
+                ZoneDrawBatch batch = pair.Value;
+                if (batch.SourceOffset < 0 || batch.StarCount <= 0)
+                    continue;
+
+                batch.PendingUploads.Clear();
+                batch.UploadedStarCount = 0;
+                QueueZoneDrawBatchRecordChunks(batch);
+            }
+        }
+
+        private void QueueZoneDrawBatchRecordChunks(ZoneDrawBatch batch)
+        {
+            int batchSize = Mathf.Max(1, appliedZonesPerDrawBatch);
+            int firstZoneIndex = batch.Key.BatchIndex * batchSize;
+            int endZoneIndex = firstZoneIndex + batchSize;
+            int destinationOffset = 0;
+            for (int zoneIndex = firstZoneIndex; zoneIndex < endZoneIndex; zoneIndex++)
+            {
+                var zoneKey = new ZoneKey(batch.Key.LayerIndex, zoneIndex);
+                if (!zoneCache.TryGetValue(zoneKey, out ZoneMeshCache cache))
+                    continue;
+
+                for (int chunkIndex = 0; chunkIndex < cache.RecordChunks.Count; chunkIndex++)
+                {
+                    StarDrawRecord[] chunk = cache.RecordChunks[chunkIndex];
+                    QueueBufferUpload(batch, chunk, destinationOffset);
+                    destinationOffset += chunk.Length;
+                }
+            }
+        }
+
+        private static void QueueBufferUpload(
+            ZoneDrawBatch batch,
+            StarDrawRecord[] records,
+            int destinationOffset)
+        {
+            if (records == null || records.Length == 0)
+                return;
+
+            batch.PendingUploads.Add(new PendingBufferUpload
+            {
+                Records = records,
+                SourceOffset = 0,
+                DestinationOffset = destinationOffset,
+                Count = records.Length
+            });
+        }
+
+        private void RetireStarBuffer(GraphicsBuffer buffer)
+        {
+            if (buffer == null)
+                return;
+
+            int currentFrame = Application.isPlaying ? Time.frameCount : editorFrameCounter;
+            retiredStarBuffers.Add(new RetiredStarBuffer
+            {
+                Buffer = buffer,
+                ReleaseFrame = currentFrame + 2
+            });
+        }
+
+        private void ReleaseRetiredStarBuffers(bool force)
+        {
+            int currentFrame = Application.isPlaying ? Time.frameCount : editorFrameCounter;
+            for (int i = retiredStarBuffers.Count - 1; i >= 0; i--)
+            {
+                RetiredStarBuffer retired = retiredStarBuffers[i];
+                if (!force && currentFrame < retired.ReleaseFrame)
+                    continue;
+
+                retired.Buffer?.Release();
+                retiredStarBuffers.RemoveAt(i);
+            }
+        }
+
+        private void RemoveZoneDrawBatch(ZoneBatchKey batchKey)
+        {
+            if (!zoneDrawBatches.TryGetValue(batchKey, out ZoneDrawBatch batch))
+                return;
+
+            estimatedZoneMeshCacheBytes = Math.Max(
+                0L,
+                estimatedZoneMeshCacheBytes - batch.EstimatedBytes);
+            FreeGlobalStarRange(batch.SourceOffset, batch.SourceCapacity);
+            batch.PendingUploads.Clear();
+            zoneDrawBatches.Remove(batchKey);
+        }
+
+        private void UpdateZoneBatchVisibilityMasks()
+        {
+            int batchSize = Mathf.Max(1, appliedZonesPerDrawBatch);
+            foreach (KeyValuePair<ZoneBatchKey, ZoneDrawBatch> pair in zoneDrawBatches)
+            {
+                ZoneBatchKey batchKey = pair.Key;
+                uint visibleMask = 0u;
+                int firstZoneIndex = batchKey.BatchIndex * batchSize;
+                for (int slot = 0; slot < batchSize; slot++)
+                {
+                    var zoneKey = new ZoneKey(batchKey.LayerIndex, firstZoneIndex + slot);
+                    if (zoneCache.TryGetValue(zoneKey, out ZoneMeshCache cache) && cache.Visible)
+                        visibleMask |= 1u << slot;
+                }
+                pair.Value.VisibleMask = visibleMask;
+            }
+        }
+
+        private long GetPendingStarBufferUploadBytes()
+        {
+            long bytes = 0L;
+            foreach (KeyValuePair<ZoneBatchKey, ZoneDrawBatch> pair in zoneDrawBatches)
+            {
+                List<PendingBufferUpload> uploads = pair.Value.PendingUploads;
+                for (int i = 0; i < uploads.Count; i++)
+                    bytes += uploads[i].Count * (long)StarDrawRecordStride;
+            }
+            return bytes;
+        }
+
         private void DestroyCachedZone(ZoneKey key)
         {
             if (!zoneCache.TryGetValue(key, out ZoneMeshCache cache))
                 return;
 
-            for (int i = 0; i < cache.Meshes.Count; i++)
-            {
-                if (cache.Meshes[i] != null)
-                {
-                    generatedMeshes.Remove(cache.Meshes[i]);
-                    DestroyUnityObject(cache.Meshes[i]);
-                }
-            }
-
+            ZoneBatchKey batchKey = GetZoneBatchKey(key);
+            zoneCache.Remove(key);
             estimatedZoneMeshCacheBytes = Math.Max(0L, estimatedZoneMeshCacheBytes - cache.EstimatedBytes);
             residentZoneStarCount = Math.Max(0, residentZoneStarCount - cache.StarCount);
-            residentZoneMeshCount = Math.Max(0, residentZoneMeshCount - cache.Meshes.Count);
-            zoneCache.Remove(key);
+            RebuildZoneDrawBatch(batchKey);
         }
 
         private void EnforceZoneMeshCacheBudget()
@@ -1729,7 +2466,7 @@ namespace StarSky
             }
 
             EnsureMilkyWayRenderer();
-            if (runtimeMilkyWayMaterial == null || milkyWayMesh == null)
+            if (runtimeMilkyWayMaterial == null || backgroundMesh == null)
             {
                 milkyWayVisible = false;
                 return;
@@ -1764,11 +2501,8 @@ namespace StarSky
                 };
             }
 
-            if (milkyWayMesh != null)
-                return;
-
-            milkyWayMesh = CreateBackgroundQuad("StarSky Milky Way Quad");
-            generatedMeshes.Add(milkyWayMesh);
+            ConfigureBackgroundMaterial(runtimeMilkyWayMaterial);
+            EnsureBackgroundMesh();
         }
 
         private void UpdateDensityRenderer()
@@ -1782,7 +2516,7 @@ namespace StarSky
             }
 
             EnsureDensityRenderer();
-            if (runtimeDensityMaterial == null || densityMesh == null)
+            if (runtimeDensityMaterial == null || backgroundMesh == null)
             {
                 densityVisible = false;
                 return;
@@ -1843,11 +2577,44 @@ namespace StarSky
                 };
             }
 
-            if (densityMesh != null)
+            ConfigureBackgroundMaterial(runtimeDensityMaterial);
+            EnsureBackgroundMesh();
+        }
+
+        private void ConfigureBackgroundMaterial(Material material)
+        {
+            if (material == null)
                 return;
 
-            densityMesh = CreateBackgroundQuad("StarSky Unresolved Star Radiance Quad");
-            generatedMeshes.Add(densityMesh);
+            if (backgroundRenderingStyle == BackgroundRenderingStyle.CubeFaces)
+                material.EnableKeyword(CubeFaceKeyword);
+            else
+                material.DisableKeyword(CubeFaceKeyword);
+        }
+
+        private void EnsureBackgroundMesh()
+        {
+            int subdivisions = Mathf.Clamp(cubeFaceSubdivisions, 4, 64);
+            bool matchesCurrentMesh = backgroundMesh != null &&
+                generatedBackgroundStyle == backgroundRenderingStyle &&
+                (backgroundRenderingStyle != BackgroundRenderingStyle.CubeFaces ||
+                 generatedCubeFaceSubdivisions == subdivisions);
+            if (matchesCurrentMesh)
+                return;
+
+            if (backgroundMesh != null)
+            {
+                generatedMeshes.Remove(backgroundMesh);
+                DestroyUnityObject(backgroundMesh);
+                backgroundMesh = null;
+            }
+
+            backgroundMesh = backgroundRenderingStyle == BackgroundRenderingStyle.CubeFaces
+                ? CreateCubeFaceBackgroundMesh(subdivisions)
+                : CreateBackgroundQuad("StarSky Fullscreen Background Quad");
+            generatedBackgroundStyle = backgroundRenderingStyle;
+            generatedCubeFaceSubdivisions = subdivisions;
+            generatedMeshes.Add(backgroundMesh);
         }
 
         private static Mesh CreateBackgroundQuad(string meshName)
@@ -1863,22 +2630,83 @@ namespace StarSky
                 new Vector3( 1.0f,  1.0f, 0.0f),
                 new Vector3(-1.0f,  1.0f, 0.0f)
             };
-            mesh.uv = new[]
+            Vector2[] uv =
             {
                 new Vector2(0.0f, 0.0f),
                 new Vector2(1.0f, 0.0f),
                 new Vector2(1.0f, 1.0f),
                 new Vector2(0.0f, 1.0f)
             };
+            mesh.uv = uv;
+            mesh.uv2 = uv;
             mesh.SetIndices(new[] { 0, 1, 2, 0, 2, 3 }, MeshTopology.Triangles, 0, false);
             mesh.bounds = new Bounds(Vector3.zero, Vector3.one * 1000000.0f);
+            mesh.UploadMeshData(true);
             return mesh;
+        }
+
+        private static Mesh CreateCubeFaceBackgroundMesh(int subdivisions)
+        {
+            int verticalSubdivisions = Mathf.Clamp(subdivisions, 4, 64);
+            int horizontalSubdivisions = verticalSubdivisions * 2;
+            int vertexCapacity =
+                6 * horizontalSubdivisions * verticalSubdivisions;
+            var vertices = new List<Vector3>(vertexCapacity);
+            var indices = new List<int>(vertexCapacity);
+
+            for (int y = 0; y < verticalSubdivisions; y++)
+            {
+                float y0 = -1.0f + 2.0f * y / verticalSubdivisions;
+                float y1 = -1.0f + 2.0f * (y + 1) / verticalSubdivisions;
+                for (int x = 0; x < horizontalSubdivisions; x++)
+                {
+                    float x0 = -1.0f + 2.0f * x / horizontalSubdivisions;
+                    float x1 = -1.0f + 2.0f * (x + 1) / horizontalSubdivisions;
+                    Vector3 p00 = new Vector3(x0, y0, 0.0f);
+                    Vector3 p10 = new Vector3(x1, y0, 0.0f);
+                    Vector3 p11 = new Vector3(x1, y1, 0.0f);
+                    Vector3 p01 = new Vector3(x0, y1, 0.0f);
+                    AddBackgroundScreenTriangle(vertices, indices, p00, p10, p11);
+                    AddBackgroundScreenTriangle(vertices, indices, p00, p11, p01);
+                }
+            }
+
+            var mesh = new Mesh
+            {
+                name = "StarSky Cubeface Projection Grid",
+                indexFormat = vertices.Count > ushort.MaxValue
+                    ? IndexFormat.UInt32
+                    : IndexFormat.UInt16
+            };
+            mesh.SetVertices(vertices);
+            mesh.SetIndices(indices, MeshTopology.Triangles, 0, false);
+            mesh.bounds = new Bounds(Vector3.zero, Vector3.one * 1000000.0f);
+            mesh.UploadMeshData(true);
+            return mesh;
+        }
+
+        private static void AddBackgroundScreenTriangle(
+            List<Vector3> vertices,
+            List<int> indices,
+            Vector3 a,
+            Vector3 b,
+            Vector3 c)
+        {
+            int vertexBase = vertices.Count;
+            vertices.Add(a);
+            vertices.Add(b);
+            vertices.Add(c);
+            indices.Add(vertexBase);
+            indices.Add(vertexBase + 1);
+            indices.Add(vertexBase + 2);
         }
 
         private void EnsurePropertyBlocks()
         {
             if (starProperties == null)
                 starProperties = new MaterialPropertyBlock();
+            if (indirectStarProperties == null)
+                indirectStarProperties = new MaterialPropertyBlock();
             if (densityProperties == null)
                 densityProperties = new MaterialPropertyBlock();
             if (milkyWayProperties == null)
@@ -2002,67 +2830,777 @@ namespace StarSky
             return new Vector3(cosDec * Mathf.Cos(ra), cosDec * Mathf.Sin(ra), Mathf.Sin(dec));
         }
 
-        private static Mesh BuildMeshChunk(
-            IReadOnlyList<CatalogStar> stars,
-            int start,
-            int count,
-            bool markGaiaG18To20Extension = false)
+        private void RecordPendingStarBufferUploads()
         {
-            var vertices = new Vector3[count * 4];
-            var colors = new Color32[count * 4];
-            var corners = new Vector2[count * 4];
-            var data = new Vector2[count * 4];
-            var indices = new int[count * 6];
+            if (globalStarSourceBuffer == null)
+                return;
 
-            for (int i = 0; i < count; i++)
+            long remainingBytes = maxStarBufferUploadMegabytesPerFrame <= 0
+                ? long.MaxValue
+                : maxStarBufferUploadMegabytesPerFrame * 1024L * 1024L;
+
+            foreach (KeyValuePair<ZoneBatchKey, ZoneDrawBatch> pair in zoneDrawBatches)
             {
-                CatalogStar star = stars[start + i];
-                Color32 color = ToneAndColor.ColorForBVIndex(star.BVIndex);
-                int vertexBase = i * 4;
-                int indexBase = i * 6;
+                ZoneDrawBatch batch = pair.Value;
+                if (batch.SourceOffset < 0)
+                    continue;
 
-                vertices[vertexBase + 0] = star.Direction;
-                vertices[vertexBase + 1] = star.Direction;
-                vertices[vertexBase + 2] = star.Direction;
-                vertices[vertexBase + 3] = star.Direction;
+                int uploadIndex = 0;
+                while (uploadIndex < batch.PendingUploads.Count)
+                {
+                    PendingBufferUpload upload = batch.PendingUploads[uploadIndex];
+                    long availableRecordCount = remainingBytes == long.MaxValue
+                        ? upload.Count
+                        : remainingBytes / StarDrawRecordStride;
+                    int recordCount = (int)Math.Min(upload.Count, availableRecordCount);
+                    if (recordCount <= 0)
+                        return;
 
-                colors[vertexBase + 0] = color;
-                colors[vertexBase + 1] = color;
-                colors[vertexBase + 2] = color;
-                colors[vertexBase + 3] = color;
+                    commandBuffer.SetBufferData(
+                        globalStarSourceBuffer,
+                        upload.Records,
+                        upload.SourceOffset,
+                        batch.SourceOffset + upload.DestinationOffset,
+                        recordCount);
+                    upload.SourceOffset += recordCount;
+                    upload.DestinationOffset += recordCount;
+                    upload.Count -= recordCount;
+                    batch.UploadedStarCount = Math.Min(
+                        batch.StarCount,
+                        batch.UploadedStarCount + recordCount);
 
-                corners[vertexBase + 0] = new Vector2(-1.0f, -1.0f);
-                corners[vertexBase + 1] = new Vector2(1.0f, -1.0f);
-                corners[vertexBase + 2] = new Vector2(1.0f, 1.0f);
-                corners[vertexBase + 3] = new Vector2(-1.0f, 1.0f);
+                    if (remainingBytes != long.MaxValue)
+                        remainingBytes -= recordCount * (long)StarDrawRecordStride;
 
-                float datasetMarker = markGaiaG18To20Extension ? 1.0f : 0.0f;
-                data[vertexBase + 0] = new Vector2(star.Magnitude, datasetMarker);
-                data[vertexBase + 1] = new Vector2(star.Magnitude, datasetMarker);
-                data[vertexBase + 2] = new Vector2(star.Magnitude, datasetMarker);
-                data[vertexBase + 3] = new Vector2(star.Magnitude, datasetMarker);
+                    if (upload.Count == 0)
+                        batch.PendingUploads.RemoveAt(uploadIndex);
+                    else
+                        uploadIndex++;
+                }
 
-                indices[indexBase + 0] = vertexBase + 0;
-                indices[indexBase + 1] = vertexBase + 1;
-                indices[indexBase + 2] = vertexBase + 2;
-                indices[indexBase + 3] = vertexBase + 0;
-                indices[indexBase + 4] = vertexBase + 2;
-                indices[indexBase + 5] = vertexBase + 3;
+                if (remainingBytes != long.MaxValue && remainingBytes < StarDrawRecordStride)
+                    return;
+            }
+        }
+
+        private void BuildGpuDrivenRangeTable(
+            out int candidateCount,
+            out int rangeCount,
+            out int maximumRangeStarCount)
+        {
+            long totalCandidateCount = 0;
+            rangeCount = 0;
+            maximumRangeStarCount = 0;
+            int batchSize = Mathf.Max(1, appliedZonesPerDrawBatch);
+
+            foreach (KeyValuePair<ZoneBatchKey, ZoneDrawBatch> pair in zoneDrawBatches)
+            {
+                ZoneDrawBatch batch = pair.Value;
+                if (batch.SourceOffset < 0 ||
+                    batch.UploadedStarCount <= 0 ||
+                    batch.VisibleMask == 0u)
+                {
+                    continue;
+                }
+
+                if (gpuDrivenRangeUploadScratch.Length <= rangeCount)
+                {
+                    int capacity = Mathf.Max(
+                        MinimumGpuDrivenRangeCapacity,
+                        gpuDrivenRangeUploadScratch.Length == 0
+                            ? MinimumGpuDrivenRangeCapacity
+                            : gpuDrivenRangeUploadScratch.Length * 2);
+                    Array.Resize(ref gpuDrivenRangeUploadScratch, capacity);
+                }
+
+                gpuDrivenRangeUploadScratch[rangeCount] = new GpuStarRangeRecord
+                {
+                    SourceOffset = (uint)batch.SourceOffset,
+                    StarCount = (uint)batch.UploadedStarCount,
+                    VisibleMask = batch.VisibleMask,
+                    ZoneBase = (uint)(batch.Key.BatchIndex * batchSize)
+                };
+                rangeCount++;
+                maximumRangeStarCount = Math.Max(
+                    maximumRangeStarCount,
+                    batch.UploadedStarCount);
+                totalCandidateCount += batch.UploadedStarCount;
             }
 
-            var mesh = new Mesh
+            candidateCount = totalCandidateCount >= int.MaxValue
+                ? int.MaxValue
+                : (int)totalCandidateCount;
+        }
+
+        private bool SupportsGpuDrivenStarPipeline(out string reason)
+        {
+            if (!SystemInfo.supportsComputeShaders)
             {
-                name = "StarSky Star Mesh",
-                indexFormat = IndexFormat.UInt32
-            };
-            mesh.vertices = vertices;
-            mesh.colors32 = colors;
-            mesh.uv = corners;
-            mesh.uv2 = data;
-            mesh.SetIndices(indices, MeshTopology.Triangles, 0, false);
-            mesh.bounds = new Bounds(Vector3.zero, Vector3.one * 1000000.0f);
-            mesh.UploadMeshData(true);
-            return mesh;
+                reason = "compute shaders are not supported";
+                return false;
+            }
+
+            if (!SystemInfo.supportsIndirectArgumentsBuffer)
+            {
+                reason = "indirect argument buffers are not supported";
+                return false;
+            }
+
+            if (!SystemInfo.supportsInstancing)
+            {
+                reason = "GPU instancing is not supported";
+                return false;
+            }
+
+            if (starCullCompute == null ||
+                gpuDrivenCullKernel < 0 ||
+                gpuDrivenBuildArgsKernel < 0)
+            {
+                reason = "one or more StarSkyCull compute kernels are unavailable";
+                return false;
+            }
+
+            if (!starCullCompute.IsSupported(gpuDrivenCullKernel) ||
+                !starCullCompute.IsSupported(gpuDrivenBuildArgsKernel))
+            {
+                reason = "one or more StarSkyCull compute kernels are unsupported on this device";
+                return false;
+            }
+
+            if (indirectStarMaterial == null)
+            {
+                reason = "the indirect star material is unavailable";
+                return false;
+            }
+
+            reason = null;
+            return true;
+        }
+
+        private bool EnsureGpuDrivenBuffers(
+            int candidateCount,
+            int rangeCount,
+            out string reason)
+        {
+            int maximumCapacity = Mathf.Max(
+                MinimumGpuDrivenVisibleStarCapacity,
+                maxGpuDrivenVisibleStars);
+            if (candidateCount > maximumCapacity)
+            {
+                reason = string.Format(
+                    "the current candidate set ({0:N0}) exceeds the configured GPU-driven capacity ({1:N0})",
+                    candidateCount,
+                    maximumCapacity);
+                return false;
+            }
+
+            if (rangeCount > MaximumGpuDispatchGroupsPerAxis)
+            {
+                reason = string.Format(
+                    "the GPU range table contains {0:N0} ranges, above the dispatch Y-axis limit of {1:N0}",
+                    rangeCount,
+                    MaximumGpuDispatchGroupsPerAxis);
+                return false;
+            }
+
+            if (!EnsureStructuredGpuBuffer(
+                ref gpuDrivenRangeBuffer,
+                ref gpuDrivenRangeCapacity,
+                Mathf.Max(1, rangeCount),
+                MinimumGpuDrivenRangeCapacity,
+                int.MaxValue,
+                GpuStarRangeRecordStride,
+                "range table",
+                out reason))
+            {
+                return false;
+            }
+
+            int brightRequiredCapacity = Mathf.Clamp(
+                Mathf.CeilToInt(candidateCount * BrightBucketCapacityFraction),
+                1,
+                maximumCapacity);
+            int mediumRequiredCapacity = Mathf.Clamp(
+                Mathf.CeilToInt(candidateCount * MediumBucketCapacityFraction),
+                1,
+                maximumCapacity);
+            int faintRequiredCapacity = Mathf.Max(1, candidateCount);
+            if (!EnsureStructuredGpuBuffer(
+                    ref gpuDrivenBrightStarBuffer,
+                    ref gpuDrivenBrightStarCapacity,
+                    brightRequiredCapacity,
+                    4096,
+                    maximumCapacity,
+                    ScreenStarRecordStride,
+                    "bright-star bucket",
+                    out reason) ||
+                !EnsureStructuredGpuBuffer(
+                    ref gpuDrivenMediumStarBuffer,
+                    ref gpuDrivenMediumStarCapacity,
+                    mediumRequiredCapacity,
+                    16384,
+                    maximumCapacity,
+                    ScreenStarRecordStride,
+                    "medium-star bucket",
+                    out reason) ||
+                !EnsureStructuredGpuBuffer(
+                    ref gpuDrivenFaintStarBuffer,
+                    ref gpuDrivenFaintStarCapacity,
+                    faintRequiredCapacity,
+                    MinimumGpuDrivenVisibleStarCapacity,
+                    maximumCapacity,
+                    ScreenStarRecordStride,
+                    "faint-star bucket",
+                    out reason))
+            {
+                return false;
+            }
+
+            if (gpuDrivenBucketCounterBuffer == null &&
+                !TryCreateFixedGpuBuffer(
+                    GraphicsBuffer.Target.Raw,
+                    3,
+                    sizeof(uint),
+                    "bucket counter",
+                    out gpuDrivenBucketCounterBuffer,
+                    out reason))
+            {
+                return false;
+            }
+
+            if (gpuDrivenIndirectArgsStagingBuffer == null &&
+                !TryCreateFixedGpuBuffer(
+                    GraphicsBuffer.Target.Raw | GraphicsBuffer.Target.CopySource,
+                    12,
+                    sizeof(uint),
+                    "layered indirect argument staging",
+                    out gpuDrivenIndirectArgsStagingBuffer,
+                    out reason))
+            {
+                return false;
+            }
+
+            if (gpuDrivenIndirectArgsBuffer == null &&
+                !TryCreateFixedGpuBuffer(
+                    GraphicsBuffer.Target.IndirectArguments |
+                        GraphicsBuffer.Target.CopyDestination,
+                    12,
+                    sizeof(uint),
+                    "layered indirect argument",
+                    out gpuDrivenIndirectArgsBuffer,
+                    out reason))
+            {
+                return false;
+            }
+
+            reason = null;
+            return true;
+        }
+
+        private bool EnsureStructuredGpuBuffer(
+            ref GraphicsBuffer buffer,
+            ref int currentCapacity,
+            int requiredCapacity,
+            int minimumCapacity,
+            int maximumCapacity,
+            int stride,
+            string label,
+            out string reason)
+        {
+            if (buffer != null && currentCapacity >= requiredCapacity)
+            {
+                reason = null;
+                return true;
+            }
+
+            int capacity = Mathf.Clamp(
+                Mathf.Max(1, minimumCapacity),
+                1,
+                maximumCapacity);
+            while (capacity < requiredCapacity && capacity <= maximumCapacity / 2)
+                capacity <<= 1;
+            if (capacity < requiredCapacity)
+                capacity = requiredCapacity;
+            capacity = Math.Min(capacity, maximumCapacity);
+
+            GraphicsBuffer replacementBuffer = null;
+            try
+            {
+                replacementBuffer = new GraphicsBuffer(
+                    GraphicsBuffer.Target.Structured,
+                    capacity,
+                    stride);
+            }
+            catch (Exception exception)
+            {
+                replacementBuffer?.Release();
+                reason = "the " + label + " buffer could not be allocated: " +
+                    exception.Message;
+                return false;
+            }
+
+            GraphicsBuffer previousBuffer = buffer;
+            buffer = replacementBuffer;
+            currentCapacity = capacity;
+            RetireStarBuffer(previousBuffer);
+            reason = null;
+            return true;
+        }
+
+        private static bool TryCreateFixedGpuBuffer(
+            GraphicsBuffer.Target target,
+            int count,
+            int stride,
+            string label,
+            out GraphicsBuffer buffer,
+            out string reason)
+        {
+            buffer = null;
+            try
+            {
+                buffer = new GraphicsBuffer(target, count, stride);
+            }
+            catch (Exception exception)
+            {
+                buffer?.Release();
+                buffer = null;
+                reason = "the " + label + " buffer could not be allocated: " +
+                    exception.Message;
+                return false;
+            }
+
+            reason = null;
+            return true;
+        }
+
+        private void RecordGpuDrivenCommonParameters()
+        {
+            Vector2 viewportSize = GetViewportSize();
+            float viewportDiameter = Mathf.Max(1.0f, Mathf.Min(viewportSize.x, viewportSize.y));
+            ToneAndColor.ComputeSkyDrawerTerms(
+                fovDegrees,
+                atmosphereEnabled,
+                bortleIndex,
+                GetActiveWorldAdaptationLuminance(),
+                displayAdaptationLuminance,
+                maxDisplayLuminance,
+                displayGamma,
+                GetActiveRelativeStarScale(),
+                GetActiveAbsoluteStarScale(),
+                out float lnInputScale,
+                out float lnFovFactor,
+                out float starLinearScale,
+                out float alphaWaOverAlphaDa,
+                out float lnTerm2,
+                out float lnOneOverMaxDisplayLuminance);
+
+            commandBuffer.SetComputeFloatParam(starCullCompute, ProjectionModeId, (float)projection);
+            commandBuffer.SetComputeFloatParam(starCullCompute, FovDegreesId, Mathf.Max(0.1f, fovDegrees));
+            commandBuffer.SetComputeFloatParam(starCullCompute, MagnitudeLimitId, currentEffectiveMagnitudeLimit);
+            commandBuffer.SetComputeFloatParam(starCullCompute, VisibleDepthModeId, (float)visibleDepthMode);
+            commandBuffer.SetComputeFloatParam(starCullCompute, PointScaleId, pointScale);
+            commandBuffer.SetComputeFloatParam(starCullCompute, StarSizeModeId, (float)starSizeMode);
+            commandBuffer.SetComputeFloatParam(starCullCompute, BoundedBrightMagnitudeId, boundedBrightMagnitude);
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                BoundedFaintMagnitudeId,
+                Mathf.Max(boundedBrightMagnitude + 0.01f, boundedFaintMagnitude));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                BoundedMinRadiusId,
+                Mathf.Max(0.01f, boundedMinRadiusPixels));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                BoundedMaxRadiusId,
+                Mathf.Max(boundedMinRadiusPixels, boundedMaxRadiusPixels));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                AdaptiveDeepStarsEnabledId,
+                useFovAdaptiveDeepStars ? 1.0f : 0.0f);
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                DeepFovStartId,
+                Mathf.Max(deepFovFullDegrees + 0.01f, deepFovStartDegrees));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                DeepFovFullId,
+                Mathf.Max(0.1f, deepFovFullDegrees));
+            commandBuffer.SetComputeFloatParam(starCullCompute, DeepSizeStartMagnitudeId, deepSizeStartMagnitude);
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                DeepSizeFullMagnitudeId,
+                Mathf.Max(deepSizeStartMagnitude + 0.01f, deepSizeFullMagnitude));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                DeepSizeStartRadiusId,
+                Mathf.Max(deepMinRadiusPixels, deepSizeStartRadiusPixels));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                DeepMinRadiusId,
+                Mathf.Max(boundedMinRadiusPixels, deepMinRadiusPixels));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                DeepExposureStartMagnitudeId,
+                deepExposureStartMagnitude);
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                DeepExposureFullMagnitudeId,
+                Mathf.Max(deepExposureStartMagnitude + 0.01f, deepExposureFullMagnitude));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                DeepExposureStopsId,
+                Mathf.Max(0.0f, deepExposureStops));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                PreserveStarHierarchyId,
+                preserveStarHierarchy ? 1.0f : 0.0f);
+            commandBuffer.SetComputeFloatParam(starCullCompute, HierarchyStartMagnitudeId, hierarchyStartMagnitude);
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                HierarchyFullMagnitudeId,
+                Mathf.Max(hierarchyStartMagnitude + 0.01f, hierarchyFullMagnitude));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                FaintLuminanceCapId,
+                Mathf.Clamp(faintLuminanceCap, 0.01f, 1.0f));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                TargetDepthMinRadiusId,
+                Mathf.Max(0.25f, targetDepthMinRadiusPixels));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                TargetDepthMinLuminanceId,
+                Mathf.Clamp(targetDepthMinLuminance, 0.001f, 1.0f));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                UnresolvedBackgroundWeightId,
+                CurrentUnresolvedBackgroundWeight);
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                UnresolvedPointCutoffId,
+                unresolvedPointCutoffMagnitude);
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                UnresolvedMagnitudeBlendWidthId,
+                Mathf.Max(0.01f, unresolvedMagnitudeBlendWidth));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                GaiaG18To20FixedAppearanceEnabledId,
+                GaiaG18To20IndexedStarCount > 0 ? 1.0f : 0.0f);
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                GaiaG18To20FixedRadiusId,
+                Mathf.Max(0.01f, gaiaG18To20FixedRadiusPixels));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                GaiaG18To20FixedLuminanceId,
+                Mathf.Max(0.0f, gaiaG18To20FixedLuminance));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                GaiaG18To20VisibilityWeightId,
+                CurrentGaiaG18To20VisibilityWeight);
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                GaiaG18To20MagnitudeLimitId,
+                CurrentGaiaG18To20MagnitudeLimit);
+            commandBuffer.SetComputeFloatParam(starCullCompute, ViewportDiameterId, viewportDiameter);
+            commandBuffer.SetComputeVectorParam(
+                starCullCompute,
+                ViewportSizeId,
+                new Vector4(viewportSize.x, viewportSize.y, 0.0f, 0.0f));
+            commandBuffer.SetComputeMatrixParam(starCullCompute, ViewRotationId, BuildViewRotation());
+            commandBuffer.SetComputeFloatParam(starCullCompute, LnInputScaleId, lnInputScale);
+            commandBuffer.SetComputeFloatParam(starCullCompute, LnFovFactorId, lnFovFactor);
+            commandBuffer.SetComputeFloatParam(starCullCompute, StarLinearScaleId, starLinearScale);
+            commandBuffer.SetComputeFloatParam(starCullCompute, AlphaWaOverAlphaDaId, alphaWaOverAlphaDa);
+            commandBuffer.SetComputeFloatParam(starCullCompute, LnTerm2Id, lnTerm2);
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                LnOneOverMaxDisplayLuminanceId,
+                lnOneOverMaxDisplayLuminance);
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                RelativeStarScaleId,
+                GetActiveRelativeStarScale());
+        }
+
+        private void WarnGpuDrivenFallback(string reason)
+        {
+            if (gpuDrivenWarningIssued)
+                return;
+
+            gpuDrivenWarningIssued = true;
+            Debug.LogWarning(
+                "StarSky GPU-driven stars are unavailable because " + reason +
+                ". Falling back to the Geometry Shader star path.",
+                this);
+        }
+
+        private bool TryRecordGpuDrivenStars()
+        {
+            BuildGpuDrivenRangeTable(
+                out int candidateCount,
+                out int rangeCount,
+                out int maximumRangeStarCount);
+            GpuDrivenCandidateStarCount = candidateCount;
+            GpuDrivenRangeCount = rangeCount;
+            GpuDrivenComputeDispatchCount = 0;
+            UsesGpuDrivenStars = false;
+            if (starRenderingBackend == StarRenderingBackend.GeometryShaderFallback)
+                return false;
+
+            if (!SupportsGpuDrivenStarPipeline(out string reason))
+            {
+                WarnGpuDrivenFallback(reason);
+                return false;
+            }
+
+            UsesGpuDrivenStars = true;
+            CurrentStarRenderingBackend = StarRenderingBackend.GpuDrivenIndirect;
+            if (GpuDrivenCandidateStarCount <= 0)
+                return true;
+
+            if (!EnsureGpuDrivenBuffers(
+                GpuDrivenCandidateStarCount,
+                GpuDrivenRangeCount,
+                out reason))
+            {
+                UsesGpuDrivenStars = false;
+                CurrentStarRenderingBackend = StarRenderingBackend.GeometryShaderFallback;
+                WarnGpuDrivenFallback(reason);
+                return false;
+            }
+
+            commandBuffer.SetBufferData(
+                gpuDrivenRangeBuffer,
+                gpuDrivenRangeUploadScratch,
+                0,
+                0,
+                GpuDrivenRangeCount);
+            commandBuffer.SetBufferData(
+                gpuDrivenBucketCounterBuffer,
+                ZeroGpuBucketCounters,
+                0,
+                0,
+                ZeroGpuBucketCounters.Length);
+
+            UpdateGpuLodRetention(GpuDrivenCandidateStarCount);
+            RecordGpuDrivenCommonParameters();
+            commandBuffer.SetComputeIntParam(
+                starCullCompute,
+                RangeCountId,
+                GpuDrivenRangeCount);
+            commandBuffer.SetComputeIntParam(
+                starCullCompute,
+                BrightCapacityId,
+                gpuDrivenBrightStarCapacity);
+            commandBuffer.SetComputeIntParam(
+                starCullCompute,
+                MediumCapacityId,
+                gpuDrivenMediumStarCapacity);
+            commandBuffer.SetComputeIntParam(
+                starCullCompute,
+                FaintCapacityId,
+                gpuDrivenFaintStarCapacity);
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                BrightBucketLuminanceId,
+                Mathf.Max(
+                    gpuMediumBucketLuminance + 0.001f,
+                    gpuBrightBucketLuminance));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                MediumBucketLuminanceId,
+                Mathf.Max(0.0001f, gpuMediumBucketLuminance));
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                MediumLodRetentionId,
+                CurrentGpuMediumLodRetention);
+            commandBuffer.SetComputeFloatParam(
+                starCullCompute,
+                FaintLodRetentionId,
+                CurrentGpuFaintLodRetention);
+            commandBuffer.SetComputeBufferParam(
+                starCullCompute,
+                gpuDrivenCullKernel,
+                StarBufferId,
+                globalStarSourceBuffer);
+            commandBuffer.SetComputeBufferParam(
+                starCullCompute,
+                gpuDrivenCullKernel,
+                RangeBufferId,
+                gpuDrivenRangeBuffer);
+            commandBuffer.SetComputeBufferParam(
+                starCullCompute,
+                gpuDrivenCullKernel,
+                BrightStarBufferId,
+                gpuDrivenBrightStarBuffer);
+            commandBuffer.SetComputeBufferParam(
+                starCullCompute,
+                gpuDrivenCullKernel,
+                MediumStarBufferId,
+                gpuDrivenMediumStarBuffer);
+            commandBuffer.SetComputeBufferParam(
+                starCullCompute,
+                gpuDrivenCullKernel,
+                FaintStarBufferId,
+                gpuDrivenFaintStarBuffer);
+            commandBuffer.SetComputeBufferParam(
+                starCullCompute,
+                gpuDrivenCullKernel,
+                BucketCountersId,
+                gpuDrivenBucketCounterBuffer);
+
+            int groupCountX = Mathf.Max(
+                1,
+                (maximumRangeStarCount + GpuDrivenThreadGroupSize - 1) /
+                    GpuDrivenThreadGroupSize);
+            if (groupCountX > MaximumGpuDispatchGroupsPerAxis)
+            {
+                UsesGpuDrivenStars = false;
+                CurrentStarRenderingBackend = StarRenderingBackend.GeometryShaderFallback;
+                WarnGpuDrivenFallback(
+                    "a source range requires more compute groups than the dispatch X-axis supports");
+                return false;
+            }
+
+            commandBuffer.DispatchCompute(
+                starCullCompute,
+                gpuDrivenCullKernel,
+                groupCountX,
+                GpuDrivenRangeCount,
+                1);
+            GpuDrivenComputeDispatchCount++;
+
+            commandBuffer.SetComputeIntParam(
+                starCullCompute,
+                BrightCapacityId,
+                gpuDrivenBrightStarCapacity);
+            commandBuffer.SetComputeIntParam(
+                starCullCompute,
+                MediumCapacityId,
+                gpuDrivenMediumStarCapacity);
+            commandBuffer.SetComputeIntParam(
+                starCullCompute,
+                FaintCapacityId,
+                gpuDrivenFaintStarCapacity);
+            commandBuffer.SetComputeBufferParam(
+                starCullCompute,
+                gpuDrivenBuildArgsKernel,
+                BucketCountersId,
+                gpuDrivenBucketCounterBuffer);
+            commandBuffer.SetComputeBufferParam(
+                starCullCompute,
+                gpuDrivenBuildArgsKernel,
+                IndirectArgsId,
+                gpuDrivenIndirectArgsStagingBuffer);
+            commandBuffer.DispatchCompute(
+                starCullCompute,
+                gpuDrivenBuildArgsKernel,
+                1,
+                1,
+                1);
+            GpuDrivenComputeDispatchCount++;
+            commandBuffer.CopyBuffer(
+                gpuDrivenIndirectArgsStagingBuffer,
+                gpuDrivenIndirectArgsBuffer);
+
+            Vector2 viewportSize = GetViewportSize();
+            RecordIndirectStarBucket(gpuDrivenFaintStarBuffer, 8 * sizeof(uint), viewportSize);
+            RecordIndirectStarBucket(gpuDrivenMediumStarBuffer, 4 * sizeof(uint), viewportSize);
+            RecordIndirectStarBucket(gpuDrivenBrightStarBuffer, 0, viewportSize);
+            return true;
+        }
+
+        private void UpdateGpuLodRetention(int candidateCount)
+        {
+            if (!useGpuStarLod || candidateCount <= gpuLodStartCandidateCount)
+            {
+                CurrentGpuMediumLodRetention = 1.0f;
+                CurrentGpuFaintLodRetention = 1.0f;
+                return;
+            }
+
+            float pressure = Mathf.InverseLerp(
+                gpuLodStartCandidateCount,
+                Mathf.Max(gpuLodStartCandidateCount + 1, gpuLodFullCandidateCount),
+                candidateCount);
+            float minimumFaintRetention = Mathf.Clamp01(gpuLodMinimumFaintRetention);
+            float minimumMediumRetention = Mathf.Sqrt(minimumFaintRetention);
+            CurrentGpuMediumLodRetention = Mathf.Lerp(
+                1.0f,
+                minimumMediumRetention,
+                pressure);
+            CurrentGpuFaintLodRetention = Mathf.Lerp(
+                1.0f,
+                minimumFaintRetention,
+                pressure);
+        }
+
+        private void RecordIndirectStarBucket(
+            GraphicsBuffer starBuffer,
+            int indirectArgsOffset,
+            Vector2 viewportSize)
+        {
+            indirectStarProperties.Clear();
+            indirectStarProperties.SetBuffer(VisibleStarBufferId, starBuffer);
+            indirectStarProperties.SetVector(
+                ViewportSizeId,
+                new Vector4(viewportSize.x, viewportSize.y, 0.0f, 0.0f));
+            if (starTexture != null)
+                indirectStarProperties.SetTexture(StarTextureId, starTexture);
+
+            commandBuffer.DrawProceduralIndirect(
+                Matrix4x4.identity,
+                indirectStarMaterial,
+                0,
+                MeshTopology.Triangles,
+                gpuDrivenIndirectArgsBuffer,
+                indirectArgsOffset,
+                indirectStarProperties);
+            CommandBufferDrawCount++;
+            StarDrawSubmissionCount++;
+        }
+
+        private void RecordGeometryShaderStars()
+        {
+            if (!SystemInfo.supportsGeometryShaders ||
+                globalStarSourceBuffer == null ||
+                starMaterial == null ||
+                starProperties == null)
+            {
+                return;
+            }
+
+            CurrentStarRenderingBackend = StarRenderingBackend.GeometryShaderFallback;
+            int batchSize = Mathf.Max(1, appliedZonesPerDrawBatch);
+            foreach (KeyValuePair<ZoneBatchKey, ZoneDrawBatch> pair in zoneDrawBatches)
+            {
+                ZoneDrawBatch batch = pair.Value;
+                if (batch.SourceOffset < 0 ||
+                    batch.UploadedStarCount <= 0 ||
+                    batch.VisibleMask == 0u)
+                {
+                    continue;
+                }
+
+                starProperties.SetBuffer(StarBufferId, globalStarSourceBuffer);
+                starProperties.SetInt(StarOffsetId, batch.SourceOffset);
+                starProperties.SetInt(VisibleZoneMaskId, unchecked((int)batch.VisibleMask));
+                starProperties.SetInt(
+                    ZoneBatchBaseId,
+                    batch.Key.BatchIndex * batchSize);
+                commandBuffer.DrawProcedural(
+                    Matrix4x4.identity,
+                    starMaterial,
+                    0,
+                    MeshTopology.Points,
+                    batch.UploadedStarCount,
+                    1,
+                    starProperties);
+                CommandBufferDrawCount++;
+                StarDrawSubmissionCount++;
+            }
         }
 
         private Camera ResolveTargetCamera()
@@ -2102,18 +3640,43 @@ namespace StarSky
             attachedCamera.AddCommandBuffer(attachedCameraEvent, commandBuffer);
         }
 
-        private void RebuildCommandBuffer()
+        private void RebuildCommandBuffer(bool commitPendingUploads = false)
         {
             CommandBufferDrawCount = 0;
-            if (commandBuffer == null || starMaterial == null)
+            StarDrawSubmissionCount = 0;
+            GpuDrivenCandidateStarCount = 0;
+            UsesGpuDrivenStars = false;
+            CurrentStarRenderingBackend = StarRenderingBackend.GeometryShaderFallback;
+            if (commandBuffer == null)
                 return;
 
             commandBuffer.Clear();
+            ReleaseRetiredStarBuffers(false);
 
-            if (milkyWayVisible && milkyWayMesh != null && runtimeMilkyWayMaterial != null)
+            bool supportsGeometryShaders = SystemInfo.supportsGeometryShaders;
+            if (!supportsGeometryShaders)
+            {
+                if (!geometryShaderWarningIssued &&
+                    (milkyWayVisible ||
+                     densityVisible ||
+                     starRenderingBackend == StarRenderingBackend.GeometryShaderFallback))
+                {
+                    geometryShaderWarningIssued = true;
+                    Debug.LogWarning(
+                        "StarSky's existing background shaders and Geometry Shader star fallback " +
+                        "require geometry-shader support. GPU-driven point stars can still render " +
+                        "when their Compute/Indirect requirements are available.",
+                        this);
+                }
+            }
+
+            if (supportsGeometryShaders &&
+                milkyWayVisible &&
+                backgroundMesh != null &&
+                runtimeMilkyWayMaterial != null)
             {
                 commandBuffer.DrawMesh(
-                    milkyWayMesh,
+                    backgroundMesh,
                     Matrix4x4.identity,
                     runtimeMilkyWayMaterial,
                     0,
@@ -2122,10 +3685,13 @@ namespace StarSky
                 CommandBufferDrawCount++;
             }
 
-            if (densityVisible && densityMesh != null && runtimeDensityMaterial != null)
+            if (supportsGeometryShaders &&
+                densityVisible &&
+                backgroundMesh != null &&
+                runtimeDensityMaterial != null)
             {
                 commandBuffer.DrawMesh(
-                    densityMesh,
+                    backgroundMesh,
                     Matrix4x4.identity,
                     runtimeDensityMaterial,
                     0,
@@ -2134,21 +3700,26 @@ namespace StarSky
                 CommandBufferDrawCount++;
             }
 
-            foreach (KeyValuePair<ZoneKey, ZoneMeshCache> pair in zoneCache)
+            if (starProperties == null)
+                return;
+
+            if (commitPendingUploads)
+                RecordPendingStarBufferUploads();
+
+            bool recordedGpuDrivenStars = TryRecordGpuDrivenStars();
+            if (!recordedGpuDrivenStars)
+                RecordGeometryShaderStars();
+
+            if (!recordedGpuDrivenStars &&
+                !supportsGeometryShaders &&
+                GpuDrivenCandidateStarCount > 0 &&
+                !geometryShaderWarningIssued)
             {
-                ZoneMeshCache cache = pair.Value;
-                if (!cache.Visible)
-                    continue;
-
-                for (int meshIndex = 0; meshIndex < cache.Meshes.Count; meshIndex++)
-                {
-                    Mesh mesh = cache.Meshes[meshIndex];
-                    if (mesh == null)
-                        continue;
-
-                    commandBuffer.DrawMesh(mesh, Matrix4x4.identity, starMaterial, 0, -1, starProperties);
-                    CommandBufferDrawCount++;
-                }
+                geometryShaderWarningIssued = true;
+                Debug.LogError(
+                    "StarSky cannot render point stars because neither the GPU-driven " +
+                    "Compute/Indirect path nor the Geometry Shader fallback is available.",
+                    this);
             }
         }
 
@@ -2164,6 +3735,47 @@ namespace StarSky
                 commandBuffer = null;
             }
             CommandBufferDrawCount = 0;
+            StarDrawSubmissionCount = 0;
+        }
+
+        private void ReleaseGpuDrivenResources()
+        {
+            gpuDrivenRangeBuffer?.Release();
+            gpuDrivenBrightStarBuffer?.Release();
+            gpuDrivenMediumStarBuffer?.Release();
+            gpuDrivenFaintStarBuffer?.Release();
+            gpuDrivenBucketCounterBuffer?.Release();
+            gpuDrivenIndirectArgsStagingBuffer?.Release();
+            gpuDrivenIndirectArgsBuffer?.Release();
+            gpuDrivenRangeBuffer = null;
+            gpuDrivenBrightStarBuffer = null;
+            gpuDrivenMediumStarBuffer = null;
+            gpuDrivenFaintStarBuffer = null;
+            gpuDrivenBucketCounterBuffer = null;
+            gpuDrivenIndirectArgsStagingBuffer = null;
+            gpuDrivenIndirectArgsBuffer = null;
+            gpuDrivenRangeCapacity = 0;
+            gpuDrivenBrightStarCapacity = 0;
+            gpuDrivenMediumStarCapacity = 0;
+            gpuDrivenFaintStarCapacity = 0;
+            GpuDrivenCandidateStarCount = 0;
+            GpuDrivenRangeCount = 0;
+            GpuDrivenComputeDispatchCount = 0;
+            CurrentGpuMediumLodRetention = 1.0f;
+            CurrentGpuFaintLodRetention = 1.0f;
+            UsesGpuDrivenStars = false;
+            CurrentStarRenderingBackend = StarRenderingBackend.GeometryShaderFallback;
+            indirectStarProperties?.Clear();
+        }
+
+        private void ReleaseGlobalStarSourceResources()
+        {
+            globalStarSourceBuffer?.Release();
+            globalStarSourceBuffer = null;
+            globalStarSourceCapacity = 0;
+            globalStarSourceHighWatermark = 0;
+            globalStarFreeRanges.Clear();
+            globalStarSourceWarningIssued = false;
         }
 
         private void ClearGeneratedObjects()
@@ -2171,14 +3783,20 @@ namespace StarSky
             CancelPendingZoneLoads();
             if (commandBuffer != null)
                 commandBuffer.Clear();
+
+            zoneDrawBatches.Clear();
+            ReleaseGpuDrivenResources();
+            ReleaseGlobalStarSourceResources();
+            ReleaseRetiredStarBuffers(true);
+
             zoneCache.Clear();
             catalogIndexes.Clear();
             gaiaG18To20CatalogIndexes.Clear();
             visibleZoneKeys.Clear();
             renderableZoneKeys.Clear();
             visibleZoneOrder.Clear();
-            densityMesh = null;
-            milkyWayMesh = null;
+            zoneBatchKeysScratch.Clear();
+            backgroundMesh = null;
             densityVisible = false;
             milkyWayVisible = false;
             for (int i = generatedMeshes.Count - 1; i >= 0; i--)
@@ -2190,7 +3808,9 @@ namespace StarSky
             generatedMeshes.Clear();
             estimatedZoneMeshCacheBytes = 0;
             residentZoneStarCount = 0;
-            residentZoneMeshCount = 0;
+            appliedZonesPerDrawBatch = -1;
+            geometryShaderWarningIssued = false;
+            gpuDrivenWarningIssued = false;
             CurrentZoneSearchFovDegrees = 0.0f;
             CurrentMaxSearchLevel = -1;
             LoadedStarCount = 0;
@@ -2225,7 +3845,7 @@ namespace StarSky
             pendingZoneLoads.Clear();
             pendingZoneKeysToCancel.Clear();
             completionBudgetFrame = -1;
-            completedMeshesThisFrame = 0;
+            completedZonePayloadsThisFrame = 0;
             while (completedZoneLoads.TryDequeue(out _))
             {
             }
@@ -2245,6 +3865,12 @@ namespace StarSky
             ClearGeneratedObjects();
             if (runtimeMaterial != null)
                 DestroyUnityObject(runtimeMaterial);
+            if (runtimeIndirectStarMaterial != null)
+            {
+                if (indirectStarMaterial == runtimeIndirectStarMaterial)
+                    indirectStarMaterial = null;
+                DestroyUnityObject(runtimeIndirectStarMaterial);
+            }
             if (runtimeDensityMaterial != null)
                 DestroyUnityObject(runtimeDensityMaterial);
             if (runtimeMilkyWayMaterial != null)

@@ -489,7 +489,7 @@ namespace StarSky
             properties.SetFloat("_StelRelativeStarScale", relativeStarScale);
         }
 
-        private static void ComputeSkyDrawerTerms(
+        public static void ComputeSkyDrawerTerms(
             float fovDegrees,
             bool atmosphereEnabled,
             int bortleIndex,

@@ -28,6 +28,9 @@ Before submitting a change:
 3. Exercise catalog reload, panning, zooming, projection selection, and the `F2` control panel.
 4. Confirm that no generated cache, local data, secrets, absolute paths, or unrelated binary output is included.
 5. Review `git diff` for accidental Unity serialization churn.
+6. Build the Windows x86_64 Player and confirm that it starts windowed, can be resized without a blurred stretched framebuffer, and can switch fullscreen with `Alt+Enter`.
+7. Verify the control panel at 1280×720, 1600×900, 1920×1080, and a high-DPI desktop scale; test panel move, resize, reset, scroll, and F2 collapse.
+8. Follow `Docs/RELEASE_GUIDE.zh-CN.md` for tagged releases.
 
 ## Licensing of contributions
 

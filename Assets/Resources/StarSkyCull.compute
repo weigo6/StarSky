@@ -1,0 +1,273 @@
+#pragma kernel CullProjectRanges
+#pragma kernel BuildIndirectArgs
+#pragma target 5.0
+
+float _StelProjectionMode;
+float _StelFovDegrees;
+float _StelMagnitudeLimit;
+float _StelVisibleDepthMode;
+float _StelPointScale;
+float _StelStarSizeMode;
+float _StelBoundedBrightMagnitude;
+float _StelBoundedFaintMagnitude;
+float _StelBoundedMinRadius;
+float _StelBoundedMaxRadius;
+float _StelAdaptiveDeepStarsEnabled;
+float _StelDeepFovStart;
+float _StelDeepFovFull;
+float _StelDeepSizeStartMagnitude;
+float _StelDeepSizeFullMagnitude;
+float _StelDeepSizeStartRadius;
+float _StelDeepMinRadius;
+float _StelDeepExposureStartMagnitude;
+float _StelDeepExposureFullMagnitude;
+float _StelDeepExposureStops;
+float _StelPreserveStarHierarchy;
+float _StelHierarchyStartMagnitude;
+float _StelHierarchyFullMagnitude;
+float _StelFaintLuminanceCap;
+float _StelTargetDepthMinRadius;
+float _StelTargetDepthMinLuminance;
+float _StelUnresolvedBackgroundWeight;
+float _StelUnresolvedPointCutoff;
+float _StelUnresolvedMagnitudeBlendWidth;
+float _StelGaiaG18To20FixedAppearanceEnabled;
+float _StelGaiaG18To20FixedRadius;
+float _StelGaiaG18To20FixedLuminance;
+float _StelGaiaG18To20VisibilityWeight;
+float _StelGaiaG18To20MagnitudeLimit;
+float _StelViewportDiameter;
+float2 _StelViewportSize;
+float4x4 _StelViewRotation;
+
+float _StelLnInputScale;
+float _StelLnFovFactor;
+float _StelStarLinearScale;
+float _StelAlphaWaOverAlphaDa;
+float _StelLnTerm2;
+float _StelLnOneOverMaxDisplayLuminance;
+float _StelRelativeStarScale;
+
+uint _StarSkyRangeCount;
+uint _StarSkyBrightCapacity;
+uint _StarSkyMediumCapacity;
+uint _StarSkyFaintCapacity;
+float _StarSkyBrightBucketLuminance;
+float _StarSkyMediumBucketLuminance;
+float _StarSkyMediumLodRetention;
+float _StarSkyFaintLodRetention;
+
+#include "../Shaders/StarSkyStarMath.cginc"
+
+struct StarDrawRecord
+{
+    float4 directionMagnitude;
+    uint packedColor;
+    uint zoneIndex;
+    float datasetMarker;
+    float padding;
+};
+
+struct GpuStarRangeRecord
+{
+    uint sourceOffset;
+    uint starCount;
+    uint visibleMask;
+    uint zoneBase;
+};
+
+struct ScreenStarRecord
+{
+    float2 centerNdc;
+    uint packedRadiusLuminance;
+    uint packedColor;
+};
+
+StructuredBuffer<StarDrawRecord> _StarSkyStarBuffer;
+StructuredBuffer<GpuStarRangeRecord> _StarSkyRangeBuffer;
+RWStructuredBuffer<ScreenStarRecord> _StarSkyBrightStarBuffer;
+RWStructuredBuffer<ScreenStarRecord> _StarSkyMediumStarBuffer;
+RWStructuredBuffer<ScreenStarRecord> _StarSkyFaintStarBuffer;
+RWByteAddressBuffer _StarSkyBucketCounters;
+RWByteAddressBuffer _StarSkyIndirectArgs;
+
+uint hashStarIndex(uint value)
+{
+    value ^= value >> 16;
+    value *= 0x7feb352du;
+    value ^= value >> 15;
+    value *= 0x846ca68bu;
+    value ^= value >> 16;
+    return value;
+}
+
+float hashToUnitFloat(uint value)
+{
+    return (hashStarIndex(value) & 0x00ffffffu) / 16777216.0;
+}
+
+void writeFaintStar(ScreenStarRecord star)
+{
+    uint destinationIndex;
+    _StarSkyBucketCounters.InterlockedAdd(8u, 1u, destinationIndex);
+    if (destinationIndex < _StarSkyFaintCapacity)
+        _StarSkyFaintStarBuffer[destinationIndex] = star;
+}
+
+void writeMediumStar(ScreenStarRecord star)
+{
+    uint destinationIndex;
+    _StarSkyBucketCounters.InterlockedAdd(4u, 1u, destinationIndex);
+    if (destinationIndex < _StarSkyMediumCapacity)
+    {
+        _StarSkyMediumStarBuffer[destinationIndex] = star;
+        return;
+    }
+
+    writeFaintStar(star);
+}
+
+void writeBrightStar(ScreenStarRecord star)
+{
+    uint destinationIndex;
+    _StarSkyBucketCounters.InterlockedAdd(0u, 1u, destinationIndex);
+    if (destinationIndex < _StarSkyBrightCapacity)
+    {
+        _StarSkyBrightStarBuffer[destinationIndex] = star;
+        return;
+    }
+
+    writeMediumStar(star);
+}
+
+[numthreads(256, 1, 1)]
+void CullProjectRanges(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint rangeIndex = dispatchThreadId.y;
+    if (rangeIndex >= _StarSkyRangeCount)
+        return;
+
+    GpuStarRangeRecord range = _StarSkyRangeBuffer[rangeIndex];
+    uint localStarIndex = dispatchThreadId.x;
+    if (localStarIndex >= range.starCount)
+        return;
+
+    uint sourceIndex = range.sourceOffset + localStarIndex;
+    StarDrawRecord star = _StarSkyStarBuffer[sourceIndex];
+    if (star.zoneIndex < range.zoneBase)
+        return;
+
+    uint zoneSlot = star.zoneIndex - range.zoneBase;
+    if (zoneSlot >= 32u || (range.visibleMask & (1u << zoneSlot)) == 0u)
+        return;
+
+    bool projectionValid;
+    float3 viewDirection = mul(
+        _StelViewRotation,
+        float4(star.directionMagnitude.xyz, 0.0)).xyz;
+    float3 projected = projectForward(viewDirection, projectionValid);
+
+    bool useFixedGaiaDeepAppearance =
+        _StelGaiaG18To20FixedAppearanceEnabled > 0.5 &&
+        star.datasetMarker > 0.5;
+    bool useTargetDepth = _StelVisibleDepthMode > 1.5;
+    float activeMagnitudeLimit = useFixedGaiaDeepAppearance
+        ? _StelGaiaG18To20MagnitudeLimit
+        : _StelMagnitudeLimit;
+    float magnitude = star.directionMagnitude.w;
+    if (!projectionValid || magnitude > activeMagnitudeLimit)
+        return;
+
+    float radius;
+    float luminance;
+    if (useFixedGaiaDeepAppearance)
+    {
+        radius = max(0.01, _StelGaiaG18To20FixedRadius);
+        luminance = max(0.0, _StelGaiaG18To20FixedLuminance) *
+            saturate(_StelGaiaG18To20VisibilityWeight);
+    }
+    else
+    {
+        float rawRCMagRadius = computeRCMagRawRadius(magnitude);
+        luminance = computeRCMagLuminance(rawRCMagRadius);
+        radius = _StelStarSizeMode > 0.5
+            ? computeBoundedRadius(magnitude)
+            : computeLegacyRadius(rawRCMagRadius);
+
+        if (useTargetDepth)
+            applyTargetDepthFloors(radius, luminance);
+
+        if (_StelStarSizeMode > 0.5)
+            applyAdaptiveDeepStarAppearance(magnitude, radius, luminance);
+    }
+
+    float unresolvedBlendWidth = max(0.0001, _StelUnresolvedMagnitudeBlendWidth);
+    float unresolvedMagnitudeWeight = smooth01(
+        (magnitude - (_StelUnresolvedPointCutoff - unresolvedBlendWidth)) /
+        unresolvedBlendWidth);
+    if (!useTargetDepth)
+        luminance *= 1.0 - saturate(_StelUnresolvedBackgroundWeight) * unresolvedMagnitudeWeight;
+    if (luminance <= 0.000001)
+        return;
+
+    radius *= _StelPointScale;
+    float fovRadius = max(0.0001, _StelFovDegrees * PI / 360.0);
+    float projectionScale = max(0.0001, fovToViewScalingFactor(fovRadius));
+    float2 viewportSize = max(float2(1.0, 1.0), _StelViewportSize);
+    float2 centerNdc = projected.xy / projectionScale *
+        (_StelViewportDiameter / viewportSize);
+    float2 radiusNdc = radius * 2.0 / viewportSize;
+
+    if (centerNdc.x + radiusNdc.x < -1.0 ||
+        centerNdc.x - radiusNdc.x > 1.0 ||
+        centerNdc.y + radiusNdc.y < -1.0 ||
+        centerNdc.y - radiusNdc.y > 1.0)
+    {
+        return;
+    }
+
+    ScreenStarRecord output;
+    output.centerNdc = centerNdc;
+    output.packedRadiusLuminance =
+        f32tof16(max(0.0, radius)) |
+        (f32tof16(saturate(luminance)) << 16);
+    output.packedColor = star.packedColor;
+
+    uint stableHashInput = sourceIndex ^ (star.zoneIndex * 0x9e3779b9u);
+    if (luminance >= _StarSkyBrightBucketLuminance)
+    {
+        writeBrightStar(output);
+    }
+    else if (luminance >= _StarSkyMediumBucketLuminance)
+    {
+        if (hashToUnitFloat(stableHashInput) <= saturate(_StarSkyMediumLodRetention))
+            writeMediumStar(output);
+    }
+    else if (hashToUnitFloat(stableHashInput) <= saturate(_StarSkyFaintLodRetention))
+    {
+        writeFaintStar(output);
+    }
+}
+
+[numthreads(1, 1, 1)]
+void BuildIndirectArgs(uint3 dispatchThreadId : SV_DispatchThreadID)
+{
+    uint brightCount = min(_StarSkyBucketCounters.Load(0u), _StarSkyBrightCapacity);
+    uint mediumCount = min(_StarSkyBucketCounters.Load(4u), _StarSkyMediumCapacity);
+    uint faintCount = min(_StarSkyBucketCounters.Load(8u), _StarSkyFaintCapacity);
+
+    _StarSkyIndirectArgs.Store(0u, 6u);
+    _StarSkyIndirectArgs.Store(4u, brightCount);
+    _StarSkyIndirectArgs.Store(8u, 0u);
+    _StarSkyIndirectArgs.Store(12u, 0u);
+
+    _StarSkyIndirectArgs.Store(16u, 6u);
+    _StarSkyIndirectArgs.Store(20u, mediumCount);
+    _StarSkyIndirectArgs.Store(24u, 0u);
+    _StarSkyIndirectArgs.Store(28u, 0u);
+
+    _StarSkyIndirectArgs.Store(32u, 6u);
+    _StarSkyIndirectArgs.Store(36u, faintCount);
+    _StarSkyIndirectArgs.Store(40u, 0u);
+    _StarSkyIndirectArgs.Store(44u, 0u);
+}

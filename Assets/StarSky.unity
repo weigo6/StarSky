@@ -155,12 +155,13 @@ MonoBehaviour:
   visibleOnStart: 1
   anchorRightOnStart: 1
   toggleKey: 283
+  allowPanelResize: 1
   panelRect:
     serializedVersion: 2
     x: 16
     y: 16
-    width: 438
-    height: 780
+    width: 420
+    height: 720
 --- !u!114 &1870745966
 MonoBehaviour:
   m_ObjectHideFlags: 0
@@ -206,6 +207,8 @@ MonoBehaviour:
   useAsyncZoneLoading: 1
   maxConcurrentZoneLoads: 2
   maxCompletedZonesPerFrame: 4
+  zonesPerDrawBatch: 16
+  maxStarBufferUploadMegabytesPerFrame: 16
   magnitudeLoadBucketSize: 0.1
   zoneCacheFrameRetention: 360
   zoneMeshCacheBudgetMegabytes: 256
@@ -258,6 +261,8 @@ MonoBehaviour:
   unresolvedStarRadianceTexture: {fileID: 2800000, guid: c2bf29c3cd528844684cb19fae767c1b, type: 3}
   unresolvedRadianceStrength: 0.1
   unresolvedRadianceTint: {r: 1, g: 1, b: 1, a: 1}
+  backgroundRenderingStyle: 1
+  cubeFaceSubdivisions: 24
   atmosphereEnabled: 0
   bortleIndex: 3
   worldAdaptationLuminance: 1
